@@ -1,7 +1,7 @@
 #ifndef SAFETY_MODES_VOLKSWAGEN_COMMON_H
 #define SAFETY_MODES_VOLKSWAGEN_COMMON_H
 
-static const uint16_t FLAG_VOLKSWAGEN_LONG_CONTROL = 1;
+#define FLAG_VOLKSWAGEN_LONG_CONTROL 1U
 
 #define MSG_LH_EPS_03        0x09FU   // RX from EPS, for driver steering torque
 #define MSG_ESP_19           0x0B2U   // RX from ABS, for wheel speeds
@@ -24,6 +24,10 @@ static const uint16_t FLAG_VOLKSWAGEN_LONG_CONTROL = 1;
 
 static void volkswagen_common_init(void) {
   safety_setup.volkswagen_longitudinal = false;
+  safety_setup.volkswagen_always_on_lateral = false;
+  safety_setup.volkswagen_radar_bus1 = false;
+  safety_setup.volkswagen_aeb_spoof = false;
+  safety_setup.volkswagen_bus_swap = false;
   return;
 }
 

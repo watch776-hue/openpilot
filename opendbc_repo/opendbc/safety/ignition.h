@@ -25,6 +25,7 @@ static uint8_t prev_counter_tesla = IGNITION_NO_COUNTER;
 static uint8_t prev_counter_vw_meb = IGNITION_NO_COUNTER;
 static uint8_t prev_counter_psa[3] = {IGNITION_NO_COUNTER, IGNITION_NO_COUNTER, IGNITION_NO_COUNTER};
 
+// cppcheck-suppress misra-c2012-8.7; external linkage required for libsafety test harness
 void ignition_can_reset(void) {
   ignition_can = false;
   ignition_can_cnt = 0U;

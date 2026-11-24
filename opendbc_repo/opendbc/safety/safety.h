@@ -178,6 +178,7 @@ static bool rx_msg_safety_check(const CANPacket_t *msg,
   bool valid = is_msg_valid(index);
   if (!valid) {
     safety.controls_allowed = false;
+    safety.acc_main_on = false;
   }
   return valid;
 }
@@ -244,6 +245,8 @@ static int get_fwd_bus(int bus_num) {
     destination_bus = 2;
   } else if (bus_num == 2) {
     destination_bus = 0;
+  } else if ((bus_num == 1) && safety_setup.current_safety_config.fwd_bus1) {
+    destination_bus = (int)safety_setup.current_safety_config.bus1_dest_bus;
   } else {
     destination_bus = -1;
   }
@@ -287,6 +290,7 @@ static void tick_copy(void) {
     if (status->lagging || !is_msg_valid(i)) {
       rx_checks_invalid = true;
       safety.controls_allowed = false;
+      safety.acc_main_on = false;
     }
   }
 
@@ -397,6 +401,8 @@ static int set_hooks_copy(uint16_t mode, uint16_t param) {
   safety_setup.current_safety_config.tx_msgs = cfg.tx_msgs;
   safety_setup.current_safety_config.tx_msgs_len = cfg.tx_msgs_len;
   safety_setup.current_safety_config.disable_forwarding = cfg.disable_forwarding;
+  safety_setup.current_safety_config.fwd_bus1 = cfg.fwd_bus1;
+  safety_setup.current_safety_config.bus1_dest_bus = cfg.bus1_dest_bus;
   return set_status;
 }
 

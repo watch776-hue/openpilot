@@ -4,7 +4,11 @@ set -e
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null && pwd)"
 cd $DIR
 
-source ../../../setup.sh
+if [ -z "${VIRTUAL_ENV:-}" ]; then
+  source ../../../setup.sh
+else
+  export PYTHONPATH="$(realpath "$DIR/../../.."):${PYTHONPATH:-}"
+fi
 
 # TODO: get UBSan and coverage without running the tests twice.
 # Run UBSan separately so its checks do not count as coverage branches.

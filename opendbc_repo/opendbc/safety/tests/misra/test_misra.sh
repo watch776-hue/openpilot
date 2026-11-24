@@ -4,7 +4,12 @@ set -e
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
 cd $DIR
 
-source ../../../../setup.sh
+BASEDIR="$(realpath "$DIR/../../../..")"
+if [ -z "${VIRTUAL_ENV:-}" ]; then
+  source ../../../../setup.sh
+else
+  export PYTHONPATH="${BASEDIR}:${PYTHONPATH:-}"
+fi
 
 GREEN="\e[1;32m"
 YELLOW="\e[1;33m"
@@ -74,3 +79,4 @@ if [ -z "$OPENDBC_ROOT" ]; then
     exit 4
   fi
 fi
+rm -f "$CHECKLIST" "${OUTPUT:-}"
