@@ -1,20 +1,76 @@
+import math
 import numpy as np
 from opendbc.can import CANPacker
-from opendbc.car import Bus, DT_CTRL, structs
+from opendbc.car import Bus, DT_CTRL, make_tester_present_msg, structs
 from opendbc.car.lateral import apply_driver_steer_torque_limits
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.volkswagen import mebcan, mlbcan, mqbcan, pqcan
-from opendbc.car.volkswagen.values import CanBus, CarControllerParams, VolkswagenFlags
+from opendbc.car.volkswagen.values import CanBus, CarControllerParams, VolkswagenFlags, VolkswagenSafetyFlags
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
+
+HCA_MAX_ABS_ANGLE_FULL_DEG = 85.0
+HCA_HYSTERESIS_REENTRY_ANGLE_DEG = 95.0
+HCA_MAX_ABS_ANGLE_STANDBY_DEG = 105.0
+HCA_MAX_ABS_RATE_FULL_DEG_S = 140.0
+HCA_MAX_ABS_RATE_STANDBY_DEG_S = 190.0
+HCA_DRIVER_PRESSED_ANGLE_FULL_DEG = 65.0
+HCA_DRIVER_PRESSED_RATE_FULL_DEG_S = 110.0
+HCA_DRIVER_PRESSED_SCALE = 0.75
+
+RADAR_UDS_TX_ADDR = 0x757
+TESTER_PRESENT_STEP = 50  # 2Hz at 100Hz CarController loop
+GRA_MIN_TARGET_KPH = 30
+
+
+def compute_hca_envelope_scale(
+  steering_angle_deg: float,
+  steering_rate_deg: float,
+  driver_pressed: bool = False,
+) -> tuple[float, bool]:
+  abs_angle = abs(float(steering_angle_deg))
+  abs_rate = abs(float(steering_rate_deg))
+
+  if math.isnan(abs_angle) or math.isnan(abs_rate):
+    return 0.0, False
+
+  if abs_angle >= HCA_MAX_ABS_ANGLE_STANDBY_DEG or abs_rate >= HCA_MAX_ABS_RATE_STANDBY_DEG_S:
+    return 0.0, False
+
+  if driver_pressed:
+    angle_span = HCA_MAX_ABS_ANGLE_STANDBY_DEG - HCA_DRIVER_PRESSED_ANGLE_FULL_DEG
+    rate_span = HCA_MAX_ABS_RATE_STANDBY_DEG_S - HCA_DRIVER_PRESSED_RATE_FULL_DEG_S
+    angle_scale = (
+      1.0 if abs_angle <= HCA_DRIVER_PRESSED_ANGLE_FULL_DEG
+      else (HCA_MAX_ABS_ANGLE_STANDBY_DEG - abs_angle) / angle_span
+    )
+    rate_scale = (
+      1.0 if abs_rate <= HCA_DRIVER_PRESSED_RATE_FULL_DEG_S
+      else (HCA_MAX_ABS_RATE_STANDBY_DEG_S - abs_rate) / rate_span
+    )
+    scale = HCA_DRIVER_PRESSED_SCALE * min(angle_scale, rate_scale)
+  else:
+    angle_span = HCA_MAX_ABS_ANGLE_STANDBY_DEG - HCA_MAX_ABS_ANGLE_FULL_DEG
+    rate_span = HCA_MAX_ABS_RATE_STANDBY_DEG_S - HCA_MAX_ABS_RATE_FULL_DEG_S
+    angle_scale = (
+      1.0 if abs_angle <= HCA_MAX_ABS_ANGLE_FULL_DEG
+      else (HCA_MAX_ABS_ANGLE_STANDBY_DEG - abs_angle) / angle_span
+    )
+    rate_scale = (
+      1.0 if abs_rate <= HCA_MAX_ABS_RATE_FULL_DEG_S
+      else (HCA_MAX_ABS_RATE_STANDBY_DEG_S - abs_rate) / rate_span
+    )
+    scale = min(angle_scale, rate_scale)
+
+  return float(np.clip(scale, 0.0, 1.0)), True
 
 
 class HCAMitigation:
   """
   Manages HCA fault mitigations for VW/Audi EPS racks:
-    * Reduces torque by 1 for a single frame after commanding the same torque value for too long
+    * Reduces torque by 1 (inward toward zero) for a single frame after commanding the same torque value for too long
   """
 
   def __init__(self, CCP):
@@ -58,12 +114,28 @@ class CarController(CarControllerBase):
     self.lead_distance_bars_last = None
     self.distance_bar_frame = 0
     self.gra_acc_counter_last = None
+    self.gra_button_pulse_ticks = 0
+    self.gra_button_cooldown_ticks = 0
+    self.gra_pulse_action: str | None = None
+    self._hca_envelope_standby = False
+    self.aeb_spoof_enabled = bool(
+      CP.openpilotLongitudinalControl
+      and any(cfg.safetyParam & VolkswagenSafetyFlags.AEB_SPOOF for cfg in CP.safetyConfigs)
+    )
     self.hca_mitigation = HCAMitigation(self.CCP)
 
   def update(self, CC, CS, now_nanos):
     actuators = CC.actuators
     hud_control = CC.hudControl
     can_sends = []
+
+    self.CAN = CanBus(self.CP)
+    uds_radar_reawakened = bool(getattr(CS, "uds_radar_reawakened", False))
+    op_long_allowed = bool(self.CP.openpilotLongitudinalControl and not uds_radar_reawakened)
+    self.aeb_spoof_enabled = bool(
+      op_long_allowed
+      and any(cfg.safetyParam & VolkswagenSafetyFlags.AEB_SPOOF for cfg in self.CP.safetyConfigs)
+    )
 
     # **** Steering Controls ************************************************ #
 
@@ -105,9 +177,28 @@ class CarController(CarControllerBase):
 
       else:
         if CC.latActive:
-          new_torque = int(round(actuators.torque * self.CCP.STEER_MAX))
-          apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last, CS.out.steeringTorque, self.CCP)
+          if not (self.CP.flags & (VolkswagenFlags.PQ | VolkswagenFlags.MLB)):
+            env_scale, hca_active_allowed = compute_hca_envelope_scale(
+              CS.out.steeringAngleDeg, CS.out.steeringRateDeg, CS.out.steeringPressed
+            )
+            if not hca_active_allowed:
+              self._hca_envelope_standby = True
+            elif (
+              abs(CS.out.steeringAngleDeg) <= HCA_HYSTERESIS_REENTRY_ANGLE_DEG
+              and abs(CS.out.steeringRateDeg) <= HCA_MAX_ABS_RATE_FULL_DEG_S
+            ):
+              self._hca_envelope_standby = False
 
+            effective_scale = 0.0 if self._hca_envelope_standby else env_scale
+          else:
+            effective_scale = 1.0
+
+          new_torque = int(round(actuators.torque * self.CCP.STEER_MAX * effective_scale))
+          apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last, CS.out.steeringTorque, self.CCP)
+        else:
+          self._hca_envelope_standby = False
+
+        # Keep inward stuck-torque mitigation AFTER envelope scaling and driver limits with zero subsequent clipping
         apply_torque = self.hca_mitigation.update(apply_torque, self.apply_torque_last)
         hca_enabled = apply_torque != 0
         self.apply_torque_last = apply_torque
@@ -134,7 +225,7 @@ class CarController(CarControllerBase):
 
     # **** Acceleration Controls ******************************************** #
 
-    if self.CP.openpilotLongitudinalControl:
+    if op_long_allowed:
       if self.frame % self.CCP.ACC_CONTROL_STEP == 0:
         if self.CP.flags & VolkswagenFlags.MEB:
           accel = float(np.clip(actuators.accel, self.CCP.ACCEL_MIN, self.CCP.ACCEL_MAX))
@@ -144,20 +235,36 @@ class CarController(CarControllerBase):
                                                            CS.out.vEgoRaw * CV.MS_TO_KPH, CS.travel_assist_available))
 
         else:
-          stopping = actuators.longControlState == LongCtrlState.stopping
-          acc_control = self.CCS.acc_control_value(CS.out.cruiseState.available, CS.out.accFaulted, CC.longActive)
-          accel = float(np.clip(actuators.accel, self.CCP.ACCEL_MIN, self.CCP.ACCEL_MAX) if CC.longActive else 0)
-          starting = actuators.longControlState == LongCtrlState.pid and (CS.esp_hold_confirmation or CS.out.vEgo < 0.25)
-          can_sends.extend(self.CCS.create_acc_accel_control(self.packer_pt, self.CAN.pt, CS.acc_type, CC.longActive, accel,
-                                                             acc_control, stopping, starting, CS.esp_hold_confirmation))
+          effective_long_active = bool(CC.longActive and not CS.out.gasPressed)
+          stopping = effective_long_active and (actuators.longControlState == LongCtrlState.stopping)
+          starting = effective_long_active and (
+            actuators.longControlState == LongCtrlState.starting
+            or (actuators.longControlState == LongCtrlState.pid and (CS.esp_hold_confirmation or CS.out.vEgo < 0.25))
+          )
+          esp_hold = effective_long_active and bool(CS.esp_hold_confirmation)
+          gas_override = bool(CC.enabled and (CC.cruiseControl.override or CS.out.gasPressed))
+          if self.CCS is mqbcan:
+            acc_control = self.CCS.acc_control_value(
+              CS.out.cruiseState.available, CS.out.accFaulted, effective_long_active, gas_override=gas_override
+            )
+          else:
+            acc_control = self.CCS.acc_control_value(CS.out.cruiseState.available, CS.out.accFaulted, effective_long_active)
+          accel = float(np.clip(actuators.accel, self.CCP.ACCEL_MIN, self.CCP.ACCEL_MAX) if effective_long_active else 0.0)
+          can_sends.extend(self.CCS.create_acc_accel_control(self.packer_pt, self.CAN.pt, CS.acc_type, effective_long_active, accel,
+                                                             acc_control, stopping, starting, esp_hold))
 
         self.accel_last = accel
 
-      #if self.aeb_available:
-      #  if self.frame % self.CCP.AEB_CONTROL_STEP == 0:
-      #    can_sends.append(self.CCS.create_aeb_control(self.packer_pt, False, False, 0.0))
-      #  if self.frame % self.CCP.AEB_HUD_STEP == 0:
-      #    can_sends.append(self.CCS.create_aeb_hud(self.packer_pt, False, False))
+      if self.aeb_spoof_enabled and self.CCS is mqbcan:
+        fcw_alert = hud_control.visualAlert == VisualAlert.fcw
+        if self.frame % self.CCP.AEB_CONTROL_STEP == 0:
+          can_sends.append(mqbcan.create_acc_10(self.packer_pt, self.CAN.pt, fcw_active=fcw_alert, aeb_active=False, accel=0.0))
+        if self.frame % self.CCP.AEB_HUD_STEP == 0:
+          can_sends.append(mqbcan.create_acc_15(self.packer_pt, self.CAN.pt, aeb_supported=False, fcw_active=fcw_alert))
+        if self.frame % TESTER_PRESENT_STEP == 0:
+          can_sends.append(make_tester_present_msg(RADAR_UDS_TX_ADDR, self.CAN.pt, suppress_response=True))
+    elif uds_radar_reawakened:
+      self.accel_last = 0.0
 
     # **** HUD Controls ***************************************************** #
 
@@ -171,7 +278,7 @@ class CarController(CarControllerBase):
     if hud_control.leadDistanceBars != self.lead_distance_bars_last:
       self.distance_bar_frame = self.frame
 
-    if self.frame % self.CCP.ACC_HUD_STEP == 0 and self.CP.openpilotLongitudinalControl:
+    if self.frame % self.CCP.ACC_HUD_STEP == 0 and op_long_allowed:
       if self.CP.flags & VolkswagenFlags.MEB:
         fcw_alert = hud_control.visualAlert == VisualAlert.fcw
         show_distance_bars = self.frame - self.distance_bar_frame < 400
@@ -184,21 +291,108 @@ class CarController(CarControllerBase):
 
       else:
         lead_distance = 0
-        if hud_control.leadVisible and self.frame * DT_CTRL > 1.0:  # Don't display lead until we know the scaling factor
+        if hud_control.leadVisible and (
+          getattr(CS, "kombi_03_seen", False) or CS.upscale_lead_car_signal or self.frame * DT_CTRL > 1.0
+        ):
           lead_distance = 512 if CS.upscale_lead_car_signal else 8
-        acc_hud_status = self.CCS.acc_hud_status_value(CS.out.cruiseState.available, CS.out.accFaulted, CC.longActive)
+        if self.CCS is mqbcan:
+          effective_long_active = bool(CC.longActive and not CS.out.gasPressed)
+          gas_override = bool(CC.enabled and (CC.cruiseControl.override or CS.out.gasPressed))
+          acc_hud_status = self.CCS.acc_hud_status_value(
+            CS.out.cruiseState.available, CS.out.accFaulted, effective_long_active, gas_override=gas_override
+          )
+        else:
+          acc_hud_status = self.CCS.acc_hud_status_value(CS.out.cruiseState.available, CS.out.accFaulted, CC.longActive)
         # FIXME: PQ may need to use the on-the-wire mph/kmh toggle to fix rounding errors
         # FIXME: Detect clusters with vEgoCluster offsets and apply an identical vCruiseCluster offset
         set_speed = hud_control.setSpeed * CV.MS_TO_KPH
         can_sends.append(self.CCS.create_acc_hud_control(self.packer_pt, self.CAN.pt, acc_hud_status, set_speed,
                                                          lead_distance, hud_control.leadDistanceBars))
 
-    # **** Stock ACC Button Controls **************************************** #
+    # **** Stock ACC Button Controls (Tier 3 GRA_ACC_01 Smart Speed & S&G) ** #
 
-    gra_send_ready = self.CP.pcmCruise and CS.gra_stock_values["COUNTER"] != self.gra_acc_counter_last
-    if gra_send_ready and (CC.cruiseControl.cancel or CC.cruiseControl.resume):
-      can_sends.append(self.CCS.create_acc_buttons_control(self.packer_pt, self.CAN.ext, CS.gra_stock_values,
-                                                           cancel=CC.cruiseControl.cancel, resume=CC.cruiseControl.resume))
+    gra_stock = CS.gra_stock_values if isinstance(CS.gra_stock_values, dict) else {"COUNTER": 0}
+    gra_counter = int(gra_stock.get("COUNTER", 0))
+    gra_send_ready = self.CP.pcmCruise and (gra_counter != self.gra_acc_counter_last)
+    resume_allowed = bool(CC.enabled and CS.out.cruiseState.enabled and not CS.out.brakePressed)
+
+    if gra_send_ready:
+      if self.CCS is mqbcan:
+        gra_bus = self.CAN.ext if (self.CAN.ext % 4) in (0, 2) else self.CAN.pt
+        if CC.cruiseControl.cancel:
+          self.gra_button_pulse_ticks = 0
+          self.gra_button_cooldown_ticks = 0
+          self.gra_pulse_action = None
+          can_sends.append(mqbcan.create_acc_buttons_control(self.packer_pt, gra_bus, gra_stock, cancel=True))
+
+        elif CC.cruiseControl.resume and resume_allowed:
+          if self.gra_pulse_action != "resume":
+            self.gra_pulse_action = "resume"
+            self.gra_button_pulse_ticks = 0
+            self.gra_button_cooldown_ticks = 0
+          if self.gra_button_cooldown_ticks > 0:
+            self.gra_button_cooldown_ticks -= 1
+          elif self.gra_button_pulse_ticks < 2:
+            self.gra_button_pulse_ticks += 1
+            if self.gra_button_pulse_ticks >= 2:
+              self.gra_button_pulse_ticks = 0
+              self.gra_button_cooldown_ticks = 3
+            can_sends.append(mqbcan.create_acc_buttons_control(self.packer_pt, gra_bus, gra_stock, resume=True))
+
+        elif resume_allowed and hud_control.setSpeed > 0 and CS.out.cruiseState.speed > 0:
+          target_kph = max(GRA_MIN_TARGET_KPH, int(round(hud_control.setSpeed * CV.MS_TO_KPH)))
+          current_kph = int(round(CS.out.cruiseState.speed * CV.MS_TO_KPH))
+          delta_kph = target_kph - current_kph
+          if delta_kph == 0:
+            self.gra_button_pulse_ticks = 0
+            self.gra_button_cooldown_ticks = 0
+            self.gra_pulse_action = None
+          else:
+            desired_action = (
+              "up10" if delta_kph >= 10 else
+              "up1" if delta_kph > 0 else
+              "down10" if delta_kph <= -10 else
+              "down1"
+            )
+            if self.gra_pulse_action != desired_action:
+              if self.gra_pulse_action == "resume":
+                self.gra_button_cooldown_ticks = 0
+              self.gra_pulse_action = desired_action
+              self.gra_button_pulse_ticks = 0
+
+            if self.gra_button_cooldown_ticks > 0:
+              self.gra_button_cooldown_ticks -= 1
+            else:
+              tip_hoch = delta_kph > 0
+              tip_runter = delta_kph < 0
+              tip_stufe_2 = abs(delta_kph) >= 10
+              self.gra_button_pulse_ticks += 1
+              if self.gra_button_pulse_ticks >= 2:
+                self.gra_button_pulse_ticks = 0
+                self.gra_button_cooldown_ticks = 4
+              can_sends.append(
+                mqbcan.create_acc_buttons_control(
+                  self.packer_pt,
+                  gra_bus,
+                  gra_stock,
+                  tip_hoch=tip_hoch,
+                  tip_runter=tip_runter,
+                  tip_stufe_2=tip_stufe_2,
+                )
+              )
+        else:
+          self.gra_button_pulse_ticks = 0
+          self.gra_button_cooldown_ticks = 0
+          self.gra_pulse_action = None
+
+      elif CC.cruiseControl.cancel or (CC.cruiseControl.resume and resume_allowed):
+        can_sends.append(self.CCS.create_acc_buttons_control(
+          self.packer_pt,
+          self.CAN.ext,
+          gra_stock,
+          cancel=CC.cruiseControl.cancel,
+          resume=CC.cruiseControl.resume and resume_allowed,
+        ))
 
     new_actuators = actuators.as_builder()
     new_actuators.torque = self.apply_torque_last / self.CCP.STEER_MAX
@@ -207,6 +401,6 @@ class CarController(CarControllerBase):
     new_actuators.accel = self.accel_last
 
     self.lead_distance_bars_last = hud_control.leadDistanceBars
-    self.gra_acc_counter_last = CS.gra_stock_values["COUNTER"]
+    self.gra_acc_counter_last = gra_counter
     self.frame += 1
     return new_actuators, can_sends

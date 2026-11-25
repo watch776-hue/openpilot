@@ -14,7 +14,8 @@ def create_steering_control(packer, bus, apply_torque, lkas_enabled):
 
 
 def create_eps_update(packer, bus, eps_stock_values, ea_simulated_torque):
-  values = {s: eps_stock_values[s] for s in [
+  stock = eps_stock_values if isinstance(eps_stock_values, dict) else {}
+  values = {s: stock.get(s, 0) for s in [
     "COUNTER",                     # Sync counter value to EPS output
     "EPS_Lenkungstyp",             # EPS rack type
     "EPS_Berechneter_LW",          # Absolute raw steering angle
@@ -52,27 +53,38 @@ def create_lka_hud_control(packer, bus, ldw_stock_values, lat_active, steering_p
   return packer.make_can_msg("LDW_02", bus, values)
 
 
-def create_acc_buttons_control(packer, bus, gra_stock_values, cancel=False, resume=False):
-  values = {s: gra_stock_values[s] for s in [
+def create_acc_buttons_control(packer, bus, gra_stock_values, cancel=False, resume=False,
+                               tip_hoch=False, tip_runter=False, tip_stufe_2=None):
+  stock = gra_stock_values if isinstance(gra_stock_values, dict) else {}
+  values = {s: stock.get(s, 0) for s in [
     "GRA_Hauptschalter",           # ACC button, on/off
     "GRA_Typ_Hauptschalter",       # ACC main button type
+    "GRA_Limiter",                 # Speed limiter toggle
     "GRA_Codierung",               # ACC button configuration/coding
-    "GRA_Tip_Stufe_2",             # unknown related to stalk type
-    "GRA_ButtonTypeInfo",          # unknown related to stalk type
+    "GRA_Typ468",                  # Stalk variant coding
+    "GRA_Tip_Stufe_2",             # Coarse +-10 km/h step flag
+    "GRA_ButtonTypeInfo",          # Stalk button type info
   ]}
+  if tip_stufe_2 is not None:
+    values["GRA_Tip_Stufe_2"] = int(bool(tip_stufe_2))
 
   values.update({
-    "COUNTER": (gra_stock_values["COUNTER"] + 1) % 16,
-    "GRA_Abbrechen": cancel,
-    "GRA_Tip_Wiederaufnahme": resume,
+    "COUNTER": (int(stock.get("COUNTER", 0)) + 1) % 16,
+    "GRA_Abbrechen": int(bool(cancel)),
+    "GRA_Tip_Setzen": 0,
+    "GRA_Tip_Hoch": int(bool(tip_hoch)),
+    "GRA_Tip_Runter": int(bool(tip_runter)),
+    "GRA_Tip_Wiederaufnahme": int(bool(resume)),
   })
 
   return packer.make_can_msg("GRA_ACC_01", bus, values)
 
 
-def acc_control_value(main_switch_on, acc_faulted, long_active):
+def acc_control_value(main_switch_on, acc_faulted, long_active, gas_override=False):
   if acc_faulted:
     acc_control = 6
+  elif gas_override:
+    acc_control = 4
   elif long_active:
     acc_control = 3
   elif main_switch_on:
@@ -83,9 +95,8 @@ def acc_control_value(main_switch_on, acc_faulted, long_active):
   return acc_control
 
 
-def acc_hud_status_value(main_switch_on, acc_faulted, long_active):
-  # TODO: happens to resemble the ACC control value for now, but extend this for init/gas override later
-  return acc_control_value(main_switch_on, acc_faulted, long_active)
+def acc_hud_status_value(main_switch_on, acc_faulted, long_active, gas_override=False):
+  return acc_control_value(main_switch_on, acc_faulted, long_active, gas_override=gas_override)
 
 
 def create_acc_accel_control(packer, bus, acc_type, acc_enabled, accel, acc_control, stopping, starting, esp_hold):
@@ -134,6 +145,7 @@ def create_acc_hud_control(packer, bus, acc_hud_status, set_speed, lead_distance
     "ACC_Wunschgeschw_02": set_speed if set_speed < 250 else 327.36,
     "ACC_Gesetzte_Zeitluecke": distance + 2,
     "ACC_Display_Prio": 3,
+    "ACC_Relevantes_Objekt": 1 if lead_distance > 0 else 0,
     "ACC_Abstandsindex": lead_distance,
   }
 
@@ -144,32 +156,53 @@ def create_acc_hud_control(packer, bus, acc_hud_status, set_speed, lead_distance
 # Refer to Self Study Program 890253: Volkswagen Driver Assistance Systems, Design and Function
 
 
-def create_aeb_control(packer, fcw_active, aeb_active, accel):
+def create_acc_10(packer, bus=0, fcw_active=False, aeb_active=False, accel=0.0):
   values = {
     "AWV_Vorstufe": 0,  # Preliminary stage
     "AWV1_Anf_Prefill": 0,  # Brake pre-fill request
     "AWV1_HBA_Param": 0,  # Brake pre-fill level
-    "AWV2_Freigabe": 0,  # Stage 2 braking release
+    "AWV2_Freigabe": 1 if fcw_active else 0,  # Stage 2 warning/braking release
     "AWV2_Ruckprofil": 0,  # Brake jerk level
-    "AWV2_Priowarnung": 0,  # Suppress lane departure warning in favor of FCW
-    "ANB_Notfallblinken": 0, # Hazard flashers request
-    "ANB_Teilbremsung_Freigabe": 0,  # Target braking release
-    "ANB_Zielbremsung_Freigabe": 0,  # Partial braking release
-    "ANB_Zielbrems_Teilbrems_Verz_Anf": 0.0,   # Acceleration requirement for target/partial braking, m/s/s
+    "AWV2_Priowarnung": 1 if fcw_active else 0,  # Suppress lane departure warning in favor of FCW
+    "ANB_Notfallblinken": 0,  # Hazard flashers request
+    "ANB_Teilbremsung_Freigabe": 1 if aeb_active else 0,  # Partial braking release
+    "ANB_Zielbremsung_Freigabe": 1 if aeb_active else 0,  # Target braking release
+    "ANB_Zielbrems_Teilbrems_Verz_Anf": accel if aeb_active else 0.0,  # Acceleration requirement, m/s^2
     "AWV_Halten": 0,  # Vehicle standstill request
-    "PCF_Time_to_collision": 0xFF,  # Pre Crash Front, populated only with a target, might be used on Audi only
+    "PCF_Time_to_collision": 2.55,  # 2.55s / 0.01 = raw 0xFF (no Pre-Crash Front target)
   }
 
-  return packer.make_can_msg("ACC_10", 0, values)
+  return packer.make_can_msg("ACC_10", bus, values)
 
 
-def create_aeb_hud(packer, aeb_supported, fcw_active):
+def create_acc_15(packer, bus=0, aeb_supported=False, fcw_active=False):
   values = {
+    "AWV_Warnung": 3 if fcw_active else 0,
     "AWV_Texte": 5 if aeb_supported else 7,  # FCW/AEB system status, display text (from menu in VAL)
-    "AWV_Status_Anzeige": 1 if aeb_supported else 2,  #  FCW/AEB system status, available or disabled
+    "AWV_Status_Anzeige": 1 if aeb_supported else 2,  # FCW/AEB system status, available or disabled
   }
 
-  return packer.make_can_msg("ACC_15", 0, values)
+  return packer.make_can_msg("ACC_15", bus, values)
+
+
+def create_aeb_control(packer, *args, bus=0, **kwargs):
+  if len(args) == 4 and not isinstance(args[0], bool):
+    bus_arg, fcw_active, aeb_active, accel = args
+    return create_acc_10(packer, bus_arg, fcw_active=fcw_active, aeb_active=aeb_active, accel=accel)
+  if len(args) == 3:
+    fcw_active, aeb_active, accel = args
+    return create_acc_10(packer, bus, fcw_active=fcw_active, aeb_active=aeb_active, accel=accel)
+  return create_acc_10(packer, bus, *args, **kwargs)
+
+
+def create_aeb_hud(packer, *args, bus=0, **kwargs):
+  if len(args) == 3 and not isinstance(args[0], bool):
+    bus_arg, aeb_supported, fcw_active = args
+    return create_acc_15(packer, bus_arg, aeb_supported=aeb_supported, fcw_active=fcw_active)
+  if len(args) == 2:
+    aeb_supported, fcw_active = args
+    return create_acc_15(packer, bus, aeb_supported=aeb_supported, fcw_active=fcw_active)
+  return create_acc_15(packer, bus, *args, **kwargs)
 
 
 def volkswagen_mqb_meb_checksum(address: int, sig, d: bytearray) -> int:

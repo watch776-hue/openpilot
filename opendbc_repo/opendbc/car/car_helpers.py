@@ -1,5 +1,7 @@
 import os
+import sys
 import time
+from pathlib import Path
 
 from opendbc.car import gen_empty_fingerprint
 from opendbc.car.can_definitions import CanRecvCallable, CanSendCallable
@@ -8,7 +10,7 @@ from opendbc.car.structs import CarParams, CarParamsT
 from opendbc.car.fingerprints import eliminate_incompatible_cars, all_legacy_fingerprint_cars
 from opendbc.car.fw_versions import ObdCallback, get_fw_versions_ordered, get_present_ecus, match_fw_to_car
 from opendbc.car.mock.values import CAR as MOCK
-from opendbc.car.values import BRANDS
+from opendbc.car.values import BRANDS, PLATFORMS
 from opendbc.car.vin import get_vin, is_valid_vin, VIN_UNKNOWN
 
 FRAME_FINGERPRINT = 100  # 1s
@@ -80,10 +82,101 @@ def can_fingerprint(can_recv: CanRecvCallable) -> tuple[str | None, dict[int, di
   return car_fingerprint, finger
 
 
+def _read_openpilot_param(key: str) -> str:
+  prefix = os.environ.get("OPENPILOT_PREFIX", "d").lstrip("/") or "d"
+  candidate_roots: list[Path] = []
+  if params_root := os.environ.get("PARAMS_ROOT"):
+    candidate_roots.append(Path(params_root))
+  else:
+    home = os.environ.get("HOME")
+    op_prefix = os.environ.get("OPENPILOT_PREFIX", "")
+    if home:
+      candidate_roots.append(Path(f"{home}/.comma{op_prefix}/params"))
+    candidate_roots.append(Path("/data/params"))
+
+  for root in candidate_roots:
+    for key_file in (root / prefix / key, root / key):
+      try:
+        if key_file.is_file():
+          return key_file.read_text(encoding="utf-8", errors="ignore").strip()
+      except OSError:
+        pass
+
+  params_mod = sys.modules.get("openpilot.common.params")
+  if params_mod is not None:
+    params_cls = getattr(params_mod, "Params", None)
+    if params_cls is not None:
+      inst = None
+      try:
+        inst = params_cls()
+      except Exception:
+        inst = None
+      if inst is not None:
+        try:
+          try:
+            val = inst.get(key)
+          except TypeError:
+            val = None
+          if hasattr(val, "_mock_name"):
+            val = None
+          if val is None or val == b"":
+            val = inst.get(key, return_default=True)
+            if hasattr(val, "_mock_name"):
+              val = None
+          if val is not None:
+            if isinstance(val, bytes):
+              return val.decode("utf-8", errors="ignore").strip()
+            return str(val).strip()
+        except Exception:
+          try:
+            if hasattr(inst, "get_param_path"):
+              p = Path(inst.get_param_path(key))
+              if p.is_file():
+                return p.read_text(encoding="utf-8", errors="ignore").strip()
+          except Exception:
+            pass
+  return ""
+
+
+def resolve_car_selected(car_selected: str | None = None) -> str:
+  candidates = [
+    car_selected,
+    os.environ.get("CarSelected"),
+    os.environ.get("ForceCarRecognition"),
+    os.environ.get("FINGERPRINT"),
+    os.environ.get("CAR_SELECTED"),
+    os.environ.get("FORCE_CAR_RECOGNITION"),
+    _read_openpilot_param("CarSelected"),
+    _read_openpilot_param("ForceCarRecognition"),
+  ]
+  for raw in candidates:
+    if raw is None:
+      continue
+    token = str(raw).strip()
+    if not token or token.upper() in ("0", "NONE", "AUTO", "FALSE", "OFF"):
+      continue
+
+    if token in interfaces:
+      return token
+    upper_token = token.upper().replace(" ", "_").replace("-", "_")
+    if upper_token in interfaces:
+      return upper_token
+
+    token_lower = token.lower()
+    for platform_name, platform in PLATFORMS.items():
+      for car_doc in getattr(platform.config, "car_docs", ()):
+        if getattr(car_doc, "name", "").strip().lower() == token_lower:
+          return str(platform_name)
+
+    carlog.warning(f"Ignoring unknown CarSelected/ForceCarRecognition value: {token!r}")
+  return ""
+
+
 # **** for use live only ****
 def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_multiplexing: ObdCallback,
-                cached_params: CarParamsT | None) -> tuple[str | None, dict, str, list[CarParams.CarFw], CarParams.FingerprintSource, bool]:
-  fixed_fingerprint = os.environ.get('FINGERPRINT', "")
+                cached_params: CarParamsT | None,
+                car_selected: str | None = None) -> tuple[str | None, dict, str, list[CarParams.CarFw], CarParams.FingerprintSource, bool]:
+  fixed_fingerprint = resolve_car_selected(car_selected)
   skip_fw_query = os.environ.get('SKIP_FW_QUERY', False)
   disable_fw_cache = os.environ.get('DISABLE_FW_CACHE', False)
   ecu_rx_addrs = set()
@@ -149,8 +242,10 @@ def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_mu
 
 
 def get_car(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_multiplexing: ObdCallback, alpha_long_allowed: bool,
-            is_release: bool, cached_params: CarParamsT | None = None):
-  candidate, fingerprints, vin, car_fw, source, exact_match = fingerprint(can_recv, can_send, set_obd_multiplexing, cached_params)
+            is_release: bool, cached_params: CarParamsT | None = None, car_selected: str | None = None):
+  candidate, fingerprints, vin, car_fw, source, exact_match = fingerprint(
+    can_recv, can_send, set_obd_multiplexing, cached_params, car_selected=car_selected
+  )
 
   if candidate is None:
     carlog.error({"event": "car doesn't match any fingerprints", "fingerprints": repr(fingerprints)})

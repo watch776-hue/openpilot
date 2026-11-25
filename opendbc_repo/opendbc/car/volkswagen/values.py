@@ -1,3 +1,4 @@
+import re
 from collections import defaultdict, namedtuple
 from dataclasses import dataclass, field
 from enum import Enum, IntFlag, StrEnum
@@ -21,30 +22,68 @@ class CanBus(CanBusBase):
   def __init__(self, CP=None, fingerprint=None) -> None:
     super().__init__(CP, fingerprint)
 
-    self._ext = self.offset
-    if CP is not None:
-      self._ext = self.offset + 2 if CP.networkLocation == NetworkLocation.gateway else self.offset
+    safety_param = CP.safetyConfigs[-1].safetyParam if (CP is not None and len(CP.safetyConfigs)) else 0
+    flags = CP.flags if CP is not None else 0
+
+    self._bus_swap = bool((flags & VolkswagenFlags.BUS_SWAP) or (safety_param & VolkswagenSafetyFlags.BUS_SWAP))
+    self._pt = self.offset + (2 if self._bus_swap else 0)
+    self._cam = self.offset + (0 if self._bus_swap else 2)
+    self._alt = self.offset + 1
+
+    if (flags & VolkswagenFlags.RADARLESS) or (safety_param & VolkswagenSafetyFlags.AEB_SPOOF):
+      self._radar: int | None = None
+      self._ext = self._pt
+    elif (flags & VolkswagenFlags.RADAR_BUS1) or (safety_param & VolkswagenSafetyFlags.RADAR_BUS1):
+      self._radar = self._alt
+      self._ext = self._cam
+    elif (flags & VolkswagenFlags.RADAR_ISOLATED) or (CP is not None and CP.networkLocation == NetworkLocation.gateway):
+      self._radar = self._cam
+      self._ext = self._cam
+    else:
+      self._radar = self._pt if CP is not None else self.offset
+      self._ext = self._pt
+
+    if flags & VolkswagenFlags.BSM_BUS0:
+      self._bsm: int | None = self.offset + 0
+    elif flags & VolkswagenFlags.BSM_BUS1:
+      self._bsm = self.offset + 1
+    elif flags & VolkswagenFlags.BSM_BUS2:
+      self._bsm = self.offset + 2
+    elif flags & VolkswagenFlags.HAS_BSM:
+      self._bsm = self._ext
+    else:
+      self._bsm = None
 
   @property
   def pt(self) -> int:
     # ADAS / Extended CAN, gateway side of the relay
-    return self.offset
+    return self._pt
 
   @property
   def alt(self) -> int:
-    # NetworkLocation.fwdCamera: radar-camera object fusion CAN
+    # NetworkLocation.fwdCamera: radar-camera object fusion CAN or T3 isolated radar
     # NetworkLocation.gateway: powertrain CAN
-    return self.offset + 1
+    return self._alt
 
   @property
   def cam(self) -> int:
     # ADAS / Extended CAN, camera side of the relay
-    return self.offset + 2
+    return self._cam
 
   @property
   def ext(self) -> int:
-    # ADAS / Extended CAN, side of the relay with the ACC radar
+    # ADAS / Extended CAN, side of the relay for stock ACC button TX ({0, 2} + offset)
     return self._ext
+
+  @property
+  def radar(self) -> int | None:
+    # Physical bus carrying J428 ACC radar frames, or None when radarless / UDS-silenced
+    return self._radar
+
+  @property
+  def bsm(self) -> int | None:
+    # Physical bus carrying SWA_01 (0x30F) Side Assist / BSM frames
+    return self._bsm
 
 
 class CarControllerParams:
@@ -199,6 +238,7 @@ class WMI(StrEnum):
   VOLKSWAGEN_CHINA_FAW = "LFV"
   SAIC_VOLKSWAGEN = "LSV"
   SKODA = "TMB"
+  AUDI_HUNGARY = "TRU"
   SEAT = "VSS"
   AUDI_EUROPE_MPV = "WA1"
   AUDI_GERMANY_CAR = "WAU"
@@ -214,7 +254,11 @@ class WMI(StrEnum):
 
 class VolkswagenSafetyFlags(IntFlag):
   LONG_CONTROL = 1
-  MEB_ALT_CRC = 2
+  ALWAYS_ON_LATERAL = 2
+  MEB_ALT_CRC = 2  # IntFlag alias used only with SafetyModel.volkswagenMeb
+  RADAR_BUS1 = 4
+  AEB_SPOOF = 8
+  BUS_SWAP = 16
 
 
 class VolkswagenFlags(IntFlag):
@@ -230,6 +274,17 @@ class VolkswagenFlags(IntFlag):
   MLB = 8
   MEB = 16
   MEB_GEN2 = 128
+
+  # MQB custom harness topology & 3-tier control flags
+  RADAR_BUS1 = 512           # T3: J428 radar isolated on Bus 1 (alt)
+  RADAR_ISOLATED = 1024      # T2/T4/T5: J428 radar isolated on cam_bus
+  RADARLESS = 2048           # T_RADARLESS or silenced Tier 2: no live radar RX frames expected
+  UDS_RADAR_DISABLE = 4096   # Tier 2: UDS 0x757->0x7C1 radar silence + 2Hz TesterPresent + AEB spoof
+  BUS_SWAP = 8192            # T5: pt_bus=offset+2, cam_bus=offset+0
+  BSM_BUS0 = 16384           # SWA_01 (0x30F) observed on offset+0
+  BSM_BUS1 = 32768           # SWA_01 (0x30F) observed on offset+1
+  BSM_BUS2 = 65536           # SWA_01 (0x30F) observed on offset+2
+  SMART_GRA_FALLBACK = 131072  # Tier 3: safe stock ACC + GRA_ACC_01 curve speed & S&G resume
 
 
 @dataclass
@@ -512,7 +567,7 @@ class CAR(Platforms):
     [VWCarDocs("Audi Q3 2019-24")],
     VolkswagenCarSpecs(wheelbase=2.68),
     chassis_codes={"8U", "F3", "FS"},
-    wmis={WMI.AUDI_EUROPE_MPV, WMI.AUDI_GERMANY_CAR, WMI.VOLKSWAGEN_CHINA_FAW},
+    wmis={WMI.AUDI_EUROPE_MPV, WMI.AUDI_GERMANY_CAR, WMI.AUDI_SPORT, WMI.AUDI_HUNGARY, WMI.VOLKSWAGEN_CHINA_FAW},
   )
   AUDI_Q5_MK1 = VolkswagenMLBPlatformConfig(
     [VWCarDocs("Audi Q5 2013-17")],
@@ -587,6 +642,9 @@ class CAR(Platforms):
   )
 
 
+AUDI_Q3_RADAR_FW_RE = re.compile(br"^\xf1\x872Q09075(72|67)[A-Z0-9 ]{2}\xf1\x89[A-Z0-9]{4}")
+
+
 def match_fw_to_car_fuzzy(live_fw_versions, vin, offline_fw_versions) -> set[str]:
   candidates = set()
 
@@ -611,7 +669,13 @@ def match_fw_to_car_fuzzy(live_fw_versions, vin, offline_fw_versions) -> set[str
       # Sanity check that live FW is in the superset of all FW, Volkswagen ECU part numbers are commonly shared
       found_versions = live_fw_versions.get(addr, [])
       expected_versions = all_ecu_versions[ecu]
-      if not any(found_version in expected_versions for found_version in found_versions):
+      has_known_fw = any(found_version in expected_versions for found_version in found_versions)
+      if not has_known_fw and platform == CAR.AUDI_Q3_MK2 and ecu[0] == Ecu.fwdRadar:
+        has_known_fw = any(
+          isinstance(found_version, (bytes, bytearray)) and AUDI_Q3_RADAR_FW_RE.match(found_version) is not None
+          for found_version in found_versions
+        )
+      if not has_known_fw:
         break
 
       valid_ecus.add(ecu[0])

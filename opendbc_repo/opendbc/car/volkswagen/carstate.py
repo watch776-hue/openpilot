@@ -1,8 +1,9 @@
+import math
 from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.volkswagen.values import DBC, CanBus, NetworkLocation, TransmissionType, GearShifter, \
+from opendbc.car.volkswagen.values import CAR, DBC, CanBus, NetworkLocation, TransmissionType, GearShifter, \
                                                       CarControllerParams, VolkswagenFlags
 
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -14,15 +15,52 @@ class CarState(CarStateBase):
     self.frame = 0
     self.eps_init_complete = False
     self.tsk_recovery_timer = 0
+    self.hca_override_recovery_frames = 0
     self.CCP = CarControllerParams(CP)
+    self.CAN = CanBus(CP)
     self.button_states = {button.event_type: False for button in self.CCP.BUTTONS}
     self.esp_hold_confirmation = False
     self.esp_standstill = False
+    self.kombi_03_seen = False
     self.upscale_lead_car_signal = False
-    self.eps_stock_values = False
-    self.acc_type = 0
+    self.eps_stock_values = {}
+    self.ldw_stock_values = {}
+    self.gra_stock_values = {"COUNTER": 0}
+    self.klr_stock_values = {}
+    self.acc_type = 2 if (CP.openpilotLongitudinalControl or CP.carFingerprint == CAR.AUDI_Q3_MK2) else 0
+    self.uds_radar_reawakened = False
     self.travel_assist_available = False
     self.curvature_meas = 0.
+
+  @staticmethod
+  def _dedupe_parsers(parsers) -> list[CANParser]:
+    out: list[CANParser] = []
+    seen_ids: set[int] = set()
+    for cp in parsers:
+      if cp is not None and id(cp) not in seen_ids:
+        seen_ids.add(id(cp))
+        out.append(cp)
+    return out
+
+  @classmethod
+  def _get_fresh_msg_vl(cls, parsers, msg_name: str, max_age_nanos: int = 1_000_000_000):
+    best_cp = None
+    best_ts = -1
+    for cp in cls._dedupe_parsers(parsers):
+      msg = cp.dbc.name_to_msg.get(msg_name)
+      if msg is None:
+        continue
+      st = cp.message_states.get(msg.address)
+      if st is None or not st.timestamps:
+        continue
+      last_ts = st.timestamps[-1]
+      ref_ts = max(cp._last_update_nanos, last_ts)
+      if ref_ts - last_ts > max_age_nanos:
+        continue
+      if last_ts > best_ts:
+        best_ts = last_ts
+        best_cp = cp
+    return best_cp.vl[msg_name] if best_cp is not None else None
 
   def update_button_enable(self, buttonEvents: list[structs.CarState.ButtonEvent]):
     if not self.CP.pcmCruise:
@@ -59,10 +97,11 @@ class CarState(CarStateBase):
     elif self.CP.flags & VolkswagenFlags.MEB:
       return self.update_meb(pt_cp, cam_cp, ext_cp)
     else:
-      return self.update_mqb(pt_cp, cam_cp, ext_cp)
+      return self.update_mqb(pt_cp, cam_cp, ext_cp, alt_cp)
 
-  def update_mqb(self, pt_cp, cam_cp, ext_cp) -> structs.CarState:
+  def update_mqb(self, pt_cp, cam_cp, ext_cp, alt_cp=None) -> structs.CarState:
     ret = structs.CarState()
+    can_bus = CanBus(self.CP)
 
     if self.CP.transmissionType == TransmissionType.direct:
       ret.gearShifter = self.parse_gear_shifter(self.CCP.shifter_values.get(pt_cp.vl["Motor_EV_01"]["MO_Waehlpos"], None))
@@ -74,8 +113,12 @@ class CarState(CarStateBase):
     else:
       ret.gearShifter = self.parse_gear_shifter(self.CCP.shifter_values.get(pt_cp.vl["Gateway_73"]["GE_Fahrstufe"], None))
 
-    if self.CP.flags & VolkswagenFlags.KOMBI_PRESENT:
-      self.upscale_lead_car_signal = bool(pt_cp.vl["Kombi_03"]["KBI_Variante"])  # Analog vs digital instrument cluster
+    kombi_03 = self._get_fresh_msg_vl((pt_cp, cam_cp, alt_cp), "Kombi_03")
+    if kombi_03 is not None:
+      self.kombi_03_seen = True
+      self.upscale_lead_car_signal = bool(kombi_03["KBI_Variante"])  # Analog vs digital Virtual Cockpit
+    elif self.CP.flags & VolkswagenFlags.KOMBI_PRESENT:
+      self.upscale_lead_car_signal = bool(pt_cp.vl["Kombi_03"]["KBI_Variante"])
 
     self.parse_wheel_speeds(ret,
       pt_cp.vl["ESP_19"]["ESP_VL_Radgeschw_02"],
@@ -98,23 +141,72 @@ class CarState(CarStateBase):
                         pt_cp.vl["Gateway_72"]["ZV_HBFS_offen"],
                         pt_cp.vl["Gateway_72"]["ZV_HD_offen"]])
 
-    if self.CP.flags & VolkswagenFlags.HAS_BSM:
+    # Multi-bus SWA_01 (0x30F) Blind Spot Monitor / Side Assist across pt, alt, and cam
+    preferred_bsm_cp = (
+      pt_cp if can_bus.bsm == can_bus.pt else
+      alt_cp if (alt_cp is not None and can_bus.bsm == can_bus.alt) else
+      cam_cp if can_bus.bsm == can_bus.cam else
+      ext_cp
+    )
+    swa_01 = self._get_fresh_msg_vl((preferred_bsm_cp, pt_cp, alt_cp, cam_cp), "SWA_01")
+    if swa_01 is not None and ((self.CP.flags & VolkswagenFlags.HAS_BSM) or self.CP.carFingerprint == CAR.AUDI_Q3_MK2):
       # Infostufe: BSM LED on, Warnung: BSM LED flashing
-      ret.leftBlindspot = bool(ext_cp.vl["SWA_01"]["SWA_Infostufe_SWA_li"]) or bool(ext_cp.vl["SWA_01"]["SWA_Warnung_SWA_li"])
-      ret.rightBlindspot = bool(ext_cp.vl["SWA_01"]["SWA_Infostufe_SWA_re"]) or bool(ext_cp.vl["SWA_01"]["SWA_Warnung_SWA_re"])
+      ret.leftBlindspot = bool(swa_01["SWA_Infostufe_SWA_li"]) or bool(swa_01["SWA_Warnung_SWA_li"])
+      ret.rightBlindspot = bool(swa_01["SWA_Infostufe_SWA_re"]) or bool(swa_01["SWA_Warnung_SWA_re"])
 
-    ret.stockFcw = bool(ext_cp.vl["ACC_10"]["AWV2_Freigabe"])
-    ret.stockAeb = bool(ext_cp.vl["ACC_10"]["ANB_Teilbremsung_Freigabe"]) or bool(ext_cp.vl["ACC_10"]["ANB_Zielbremsung_Freigabe"])
+    # Multi-topology radar signal resolution (T1 Bus 0, T2/T4 Bus 2, T3 Bus 1, T5 Bus 0, or None when radarless / Tier 2 UDS silenced)
+    if can_bus.radar is None:
+      ret.stockFcw = False
+      ret.stockAeb = False
+      self.acc_type = 2
+      acc_limiter_mode = False
+      cruise_speed_kph = 0.0
+      acc_06_state = pt_cp.message_states.get(0x122)
+      if acc_06_state is not None:
+        if bool(acc_06_state.timestamps) or acc_06_state.first_seen_nanos > 0 or acc_06_state.counter_fail > 0:
+          self.uds_radar_reawakened = True
+        # Prevent rogue/static 0x122 frames from tripping counter_fail >= MAX_BAD_COUNTER and masking accFaulted with canError
+        acc_06_state.counter_fail = 0
+    else:
+      preferred_radar_cp = (
+        alt_cp if (alt_cp is not None and can_bus.radar == can_bus.alt) else
+        cam_cp if can_bus.radar == can_bus.cam else
+        pt_cp
+      )
+      radar_parsers = (preferred_radar_cp, ext_cp, cam_cp, alt_cp, pt_cp)
 
-    self.acc_type = ext_cp.vl["ACC_06"]["ACC_Typ"]
+      acc_10 = self._get_fresh_msg_vl(radar_parsers, "ACC_10")
+      if acc_10 is not None:
+        ret.stockFcw = bool(acc_10["AWV2_Freigabe"])
+        ret.stockAeb = bool(acc_10["ANB_Teilbremsung_Freigabe"]) or bool(acc_10["ANB_Zielbremsung_Freigabe"])
+
+      acc_06 = self._get_fresh_msg_vl(radar_parsers, "ACC_06")
+      if acc_06 is not None:
+        raw_acc_type = int(acc_06["ACC_Typ"])
+        if raw_acc_type != 0 or self.CP.transmissionType == TransmissionType.manual:
+          self.acc_type = raw_acc_type
+        elif self.CP.openpilotLongitudinalControl or self.CP.carFingerprint == CAR.AUDI_Q3_MK2:
+          self.acc_type = 2
+        else:
+          self.acc_type = raw_acc_type
+      elif self.CP.openpilotLongitudinalControl or self.CP.carFingerprint == CAR.AUDI_Q3_MK2:
+        self.acc_type = 2
+
+      acc_02 = self._get_fresh_msg_vl(radar_parsers, "ACC_02")
+      if acc_02 is not None:
+        acc_limiter_mode = acc_02["ACC_Gesetzte_Zeitluecke"] == 0
+        cruise_speed_kph = float(acc_02["ACC_Wunschgeschw_02"])
+      else:
+        acc_limiter_mode = False
+        cruise_speed_kph = 0.0
+
     self.esp_hold_confirmation = bool(pt_cp.vl["ESP_21"]["ESP_Haltebestaetigung"])
-    acc_limiter_mode = ext_cp.vl["ACC_02"]["ACC_Gesetzte_Zeitluecke"] == 0
     speed_limiter_mode = bool(pt_cp.vl["TSK_06"]["TSK_Limiter_ausgewaehlt"])
 
     ret.cruiseState.available = pt_cp.vl["TSK_06"]["TSK_Status"] in (2, 3, 4, 5)
     ret.cruiseState.enabled = pt_cp.vl["TSK_06"]["TSK_Status"] in (3, 4, 5)
-    ret.cruiseState.speed = ext_cp.vl["ACC_02"]["ACC_Wunschgeschw_02"] * CV.KPH_TO_MS if self.CP.pcmCruise else 0
-    ret.accFaulted = pt_cp.vl["TSK_06"]["TSK_Status"] in (6, 7)
+    ret.cruiseState.speed = cruise_speed_kph * CV.KPH_TO_MS if self.CP.pcmCruise else 0.0
+    ret.accFaulted = bool(pt_cp.vl["TSK_06"]["TSK_Status"] in (6, 7) or self.uds_radar_reawakened)
 
     ret.leftBlinker = bool(pt_cp.vl["Blinkmodi_02"]["Comfort_Signal_Left"])
     ret.rightBlinker = bool(pt_cp.vl["Blinkmodi_02"]["Comfort_Signal_Right"])
@@ -136,7 +228,8 @@ class CarState(CarStateBase):
       ret.cruiseState.speed = 0
 
     self.eps_stock_values = pt_cp.vl["LH_EPS_03"]
-    self.ldw_stock_values = cam_cp.vl["LDW_02"] if self.CP.networkLocation == NetworkLocation.fwdCamera else {}
+    ldw_02 = self._get_fresh_msg_vl((cam_cp,), "LDW_02") if self.CP.networkLocation == NetworkLocation.fwdCamera else None
+    self.ldw_stock_values = ldw_02 if ldw_02 is not None else {}
     self.gra_stock_values = pt_cp.vl["GRA_ACC_01"]
 
     ret.buttonEvents = self.create_button_events(pt_cp, self.CCP.BUTTONS)
@@ -393,15 +486,43 @@ class CarState(CarStateBase):
     ret.steeringTorque = pt_cp.vl["LH_EPS_03"]["EPS_Lenkmoment"] * (1, -1)[int(pt_cp.vl["LH_EPS_03"]["EPS_VZ_Lenkmoment"])]
     ret.steeringPressed = abs(ret.steeringTorque) > self.CCP.STEER_DRIVER_ALLOWANCE
 
+    in_drive = ret.gearShifter not in (GearShifter.park, GearShifter.reverse, GearShifter.neutral)
     hca_status = self.CCP.hca_status_values.get(pt_cp.vl["LH_EPS_03"]["EPS_HCA_Status"])
-    ret.steerFaultTemporary, ret.steerFaultPermanent = self.update_hca_state(hca_status)
+    ret.steerFaultTemporary, ret.steerFaultPermanent = self.update_hca_state(
+      hca_status,
+      in_drive=in_drive,
+      steering_angle_deg=ret.steeringAngleDeg,
+      steering_rate_deg=ret.steeringRateDeg,
+      steering_pressed=ret.steeringPressed,
+    )
 
-  def update_hca_state(self, hca_status, in_drive=True):
-    # Treat FAULT as temporary for worst likely EPS recovery time, for cars without factory Lane Assist
-    # DISABLED means the EPS hasn't been configured to support Lane Assist
+  def update_hca_state(
+    self,
+    hca_status,
+    in_drive: bool = True,
+    steering_angle_deg: float = 0.0,
+    steering_rate_deg: float = 0.0,
+    steering_pressed: bool = False,
+  ):
+    # Treat FAULT as temporary during initial startup (<6s), permanent once EPS init completes.
+    # DISABLED means the EPS hasn't been configured to support Lane Assist.
+    # Transient REJECTED (4) / PREEMPTED (8) during high-angle (>85 deg), high-rate (>140 deg/s),
+    # or driver-override steering is expected MQB EPS envelope behavior and must not fault/disconnect.
     self.eps_init_complete = self.eps_init_complete or (hca_status in ("DISABLED", "READY", "ACTIVE") or self.frame > 600)
-    perm_fault = in_drive and hca_status == "DISABLED" or (self.eps_init_complete and hca_status == "FAULT")
-    temp_fault = in_drive and hca_status in ("REJECTED", "PREEMPTED") or not self.eps_init_complete
+
+    in_envelope_override = abs(steering_angle_deg) > 85.0 or abs(steering_rate_deg) > 140.0 or bool(steering_pressed)
+    if in_envelope_override:
+      self.hca_override_recovery_frames = 50  # 0.5s at 100Hz grace window for EPS 4/8 -> 3/5 transition
+    elif self.hca_override_recovery_frames > 0:
+      self.hca_override_recovery_frames -= 1
+
+    suppress_transient_reject = in_envelope_override or (self.hca_override_recovery_frames > 0)
+
+    perm_fault = bool(in_drive and (hca_status == "DISABLED" or (self.eps_init_complete and hca_status == "FAULT")))
+    temp_fault = bool(
+      (in_drive and hca_status in ("REJECTED", "PREEMPTED") and not suppress_transient_reject)
+      or not self.eps_init_complete
+    )
     return temp_fault, perm_fault
 
   def update_acc_fault(self, acc_fault, engine_off, long_inhibit, recovery_frames=10):
@@ -418,22 +539,36 @@ class CarState(CarStateBase):
     elif CP.flags & VolkswagenFlags.MEB:
       return CarState.get_can_parsers_meb(CP)
 
-    # manually configure some optional and variable-rate/edge-triggered messages
+    # manually configure optional, multi-bus, and variable-rate/edge-triggered messages
     pt_messages, cam_messages, alt_messages = [], [], []
 
     if not CP.flags & VolkswagenFlags.MLB:
-      pt_messages += [
-        ("Blinkmodi_02", 1)  # From J519 BCM (sent at 1Hz when no lights active, 50Hz when active)
+      optional_multi_bus = [
+        ("SWA_01", math.nan),
+        ("ACC_10", math.nan),
+        ("ACC_06", math.nan),
+        ("ACC_02", math.nan),
       ]
-    if CP.flags & VolkswagenFlags.STOCK_HCA_PRESENT:
+      pt_messages += [
+        ("Blinkmodi_02", 1),  # From J519 BCM (sent at 1Hz when no lights active, 50Hz when active)
+        ("Kombi_03", math.nan),
+      ] + optional_multi_bus
+      cam_messages += [
+        ("LDW_02", math.nan),
+        ("Kombi_03", math.nan),
+        ("HCA_01", 1 if CP.flags & VolkswagenFlags.STOCK_HCA_PRESENT else math.nan),
+      ] + optional_multi_bus
+      alt_messages += list(optional_multi_bus)
+    elif CP.flags & VolkswagenFlags.STOCK_HCA_PRESENT:
       cam_messages += [
         ("HCA_01", 1),  # From R242 Driver assistance camera, 50Hz if steering/1Hz if not
       ]
 
+    can_bus = CanBus(CP)
     return {
-      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, CanBus(CP).pt),
-      Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], cam_messages, CanBus(CP).cam),
-      Bus.alt: CANParser(DBC[CP.carFingerprint][Bus.pt], alt_messages, CanBus(CP).alt),
+      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, can_bus.pt),
+      Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], cam_messages, can_bus.cam),
+      Bus.alt: CANParser(DBC[CP.carFingerprint][Bus.pt], alt_messages, can_bus.alt),
     }
 
   @staticmethod
