@@ -1,8 +1,10 @@
 """Unit tests for 2024 Audi Q3 (MQB) Milestone M3 (F9-F12, F17-F20)."""
 from __future__ import annotations
 
+import ast
 import json
 import math
+from pathlib import Path
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -12,7 +14,7 @@ import numpy as np
 from opendbc.car.structs import car
 from opendbc.car.volkswagen.interface import CarInterface as VWCarInterface
 from opendbc.car.volkswagen.values import CAR as VW_CAR
-from openpilot.cereal import log
+from openpilot.cereal import log, messaging
 from openpilot.common.constants import CV
 from openpilot.common.params import ParamKeyFlag, Params
 from openpilot.selfdrive.car.audi_q3_topology import AudiQ3TopologyProbe
@@ -22,6 +24,7 @@ from openpilot.selfdrive.controls.controlsd import Controls, TIER3_GRA_MIN_SPEED
 from openpilot.selfdrive.controls.lib.auto_overtake import AutoOvertakeController, evaluate_vision_lane_clearance
 from openpilot.selfdrive.controls.lib.curve_speed import compute_curve_target_speed
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+from openpilot.selfdrive.modeld.modeld import extract_desire_inputs
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl, LongCtrlState, long_control_state_trans
 from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
 from openpilot.selfdrive.controls.lib.proactive_longitudinal import (
@@ -821,6 +824,171 @@ class TestAudiQ3M3(unittest.TestCase):
     self.params.put_bool("AlwaysOnLateral", True, block=True)
     ctrl._refresh_params()
     self.assertTrue(ctrl.always_on_lateral_enabled)
+
+  # ---- M6 Phase 2 Tier-5 Hardening Regression Tests (B1 & B3) ----
+  def test_b1_alka_brake_aborts_nudgeless_and_nav_lane_change(self) -> None:
+    # 1. Brake during preLaneChange under ALKA (lateral_active=True) blocks transition to laneChangeStarting
+    dh_pre = DesireHelper(params=self.params)
+    cs_blink = car.CarState(vEgo=20.0, leftBlinker=True, leftBlindspot=False, steeringPressed=False, brakePressed=False)
+    for _ in range(10):  # 0.5s < 0.8s nudgeless confirmation -> in preLaneChange
+      dh_pre.update(cs_blink, lateral_active=True, lane_change_prob=0.5)
+    self.assertEqual(dh_pre.lane_change_state, log.LaneChangeState.preLaneChange)
+    self.assertEqual(dh_pre.desire, log.Desire.none)
+
+    cs_brake_blink = car.CarState(vEgo=20.0, leftBlinker=True, leftBlindspot=False, steeringPressed=False, brakePressed=True)
+    for _ in range(10):
+      dh_pre.update(cs_brake_blink, lateral_active=True, lane_change_prob=0.5)
+      self.assertEqual(dh_pre.lane_change_state, log.LaneChangeState.off)
+      self.assertEqual(dh_pre.lane_change_direction, log.LaneChangeDirection.none)
+      self.assertEqual(dh_pre.lane_change_timer, 0.0)
+      self.assertEqual(dh_pre.desire, log.Desire.none)
+
+    # 2. Brake during active nudgeless laneChangeStarting under ALKA immediately aborts
+    dh_nud = DesireHelper(params=self.params)
+    for _ in range(20):  # 1.0s >= 0.8s confirmation -> laneChangeStarting
+      dh_nud.update(cs_blink, lateral_active=True, lane_change_prob=0.5)
+    self.assertEqual(dh_nud.lane_change_state, log.LaneChangeState.laneChangeStarting)
+    self.assertEqual(dh_nud.desire, log.Desire.laneChangeLeft)
+
+    dh_nud.update(cs_brake_blink, lateral_active=True, lane_change_prob=0.5)
+    self.assertEqual(dh_nud.lane_change_state, log.LaneChangeState.off)
+    self.assertEqual(dh_nud.lane_change_direction, log.LaneChangeDirection.none)
+    self.assertEqual(dh_nud.lane_change_timer, 0.0)
+    self.assertEqual(dh_nud.desire, log.Desire.none)
+    assert dh_nud.last_overtake_plan is not None
+    self.assertEqual(dh_nud.last_overtake_plan.state, "idle")
+
+    # Releasing brake while blinker stays continuously held does NOT spuriously re-start lane change
+    dh_nud.update(cs_blink, lateral_active=True, lane_change_prob=0.5)
+    self.assertEqual(dh_nud.lane_change_state, log.LaneChangeState.off)
+    self.assertEqual(dh_nud.desire, log.Desire.none)
+
+    # Toggling blinker off then on with brakePressed=False restores normal nudgeless lane change
+    cs_off = car.CarState(vEgo=20.0, leftBlinker=False, brakePressed=False)
+    dh_nud.update(cs_off, lateral_active=True, lane_change_prob=0.0)
+    for _ in range(16):
+      dh_nud.update(cs_blink, lateral_active=True, lane_change_prob=0.5)
+    self.assertEqual(dh_nud.lane_change_state, log.LaneChangeState.laneChangeStarting)
+    self.assertEqual(dh_nud.desire, log.Desire.laneChangeLeft)
+
+    # 3. Brake suppresses Turn-by-Turn nav lane-change & turn desires under ALKA
+    dh_nav = DesireHelper(params=self.params)
+    exit_maneuver = {"maneuver_type": "exit_right", "distance_m": 60.0, "target_speed_mps": 13.9, "road_name": "國道一號"}
+    cs_nav_brake = car.CarState(vEgo=25.0, brakePressed=True, rightBlindspot=False)
+    dh_nav.update(cs_nav_brake, lateral_active=True, lane_change_prob=0.0, nav_maneuver=exit_maneuver)
+    self.assertEqual(dh_nav.desire, log.Desire.none)
+
+    # Normal Turn-by-Turn nav desire still works when brakePressed=False
+    cs_nav_ok = car.CarState(vEgo=25.0, brakePressed=False, rightBlindspot=False)
+    dh_nav.update(cs_nav_ok, lateral_active=True, lane_change_prob=0.0, nav_maneuver=exit_maneuver)
+    self.assertEqual(dh_nav.desire, log.Desire.laneChangeRight)
+
+  def test_b3_modeld_desire_helper_wiring(self) -> None:
+    # 1. Verify modeld.py AST subscribes to radarState and passes full kwargs to DH.update()
+    modeld_path = Path(__file__).resolve().parents[2] / "modeld" / "modeld.py"
+    tree = ast.parse(modeld_path.read_text(encoding="utf-8"))
+
+    submaster_has_radar = False
+    dh_update_kwargs: set[str] = set()
+    for node in ast.walk(tree):
+      if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Name) and node.func.id == "SubMaster" and node.args:
+          if isinstance(node.args[0], ast.List):
+            services = [elt.value for elt in node.args[0].elts if isinstance(elt, ast.Constant)]
+            if "radarState" in services:
+              submaster_has_radar = True
+        elif isinstance(node.func, ast.Attribute) and node.func.attr == "update":
+          if isinstance(node.func.value, ast.Name) and node.func.value.id == "DH":
+            dh_update_kwargs.update(kw.arg for kw in node.keywords if kw.arg is not None)
+
+    self.assertTrue(submaster_has_radar, "modeld.py SubMaster must subscribe to radarState")
+    for expected_kw in ("v_cruise", "has_lead", "v_lead", "d_lead", "left_lane_safe", "right_lane_safe", "rhd"):
+      self.assertIn(expected_kw, dh_update_kwargs, f"modeld.py DH.update missing keyword arg {expected_kw}")
+
+    # 2. Verify extract_desire_inputs() before radarState is seen and with unset vCruise (255)
+    sm = messaging.SubMaster(["carState", "radarState"], ignore_alive=["radarState"], ignore_avg_freq=["radarState"])
+    cs_unset = messaging.new_message("carState")
+    cs_unset.carState.vEgo = 26.0
+    cs_unset.carState.vCruise = 255.0
+    sm.update_msgs(1.0, [cs_unset.as_reader()])
+
+    pre_inputs = extract_desire_inputs(sm, None, False)
+    self.assertFalse(pre_inputs["has_lead"])
+    self.assertEqual(pre_inputs["v_cruise"], 0.0)
+    self.assertTrue(pre_inputs["left_lane_safe"])
+    self.assertTrue(pre_inputs["right_lane_safe"])
+    self.assertFalse(pre_inputs["rhd"])
+
+    # 3. Build real capnp modelV2 helper (clear vs barrier-blocked adjacent lane)
+    def _build_model_v2(left_edge_y: float, right_edge_y: float):
+      msg = messaging.new_message("modelV2")
+      m = msg.modelV2
+      m.init("roadEdges", 2)
+      m.roadEdges[0].y = [left_edge_y, left_edge_y]
+      m.roadEdges[1].y = [right_edge_y, right_edge_y]
+      m.init("laneLines", 4)
+      m.laneLines[0].y = [-5.4, -5.4]
+      m.laneLines[1].y = [-1.8, -1.8]
+      m.laneLines[2].y = [1.8, 1.8]
+      m.laneLines[3].y = [5.4, 5.4]
+      m.laneLineProbs = [0.9, 0.9, 0.9, 0.9]
+      return m
+
+    cs_msg = messaging.new_message("carState")
+    cs_msg.carState.vEgo = 26.0
+    cs_msg.carState.vCruise = 110.0
+    radar_msg = messaging.new_message("radarState")
+    radar_msg.radarState.leadOne.present = True
+    radar_msg.radarState.leadOne.vLead = 20.0
+    radar_msg.radarState.leadOne.dRel = 35.0
+    sm.update_msgs(2.0, [cs_msg.as_reader(), radar_msg.as_reader()])
+
+    clear_model = _build_model_v2(left_edge_y=-5.8, right_edge_y=5.8)
+    inputs_lhd = extract_desire_inputs(sm, clear_model, False)
+    self.assertTrue(inputs_lhd["has_lead"])
+    self.assertAlmostEqual(inputs_lhd["v_lead"], 20.0, places=4)
+    self.assertAlmostEqual(inputs_lhd["d_lead"], 35.0, places=4)
+    self.assertAlmostEqual(inputs_lhd["v_cruise"], 110.0 * CV.KPH_TO_MS, places=4)
+    self.assertTrue(inputs_lhd["left_lane_safe"])
+    self.assertTrue(inputs_lhd["right_lane_safe"])
+    self.assertFalse(inputs_lhd["rhd"])
+
+    # Live DesireHelper driven by modeld extract_desire_inputs triggers LHD overtake -> laneChangeLeft
+    dh_lhd = DesireHelper(params=self.params)
+    for _ in range(85):
+      dh_lhd.update(sm["carState"], True, 0.5, **inputs_lhd)
+    self.assertEqual(dh_lhd.desire, log.Desire.laneChangeLeft)
+
+    # RHD mode triggers overtake -> laneChangeRight
+    inputs_rhd = extract_desire_inputs(sm, clear_model, True)
+    self.assertTrue(inputs_rhd["rhd"])
+    dh_rhd = DesireHelper(params=self.params)
+    for _ in range(85):
+      dh_rhd.update(sm["carState"], True, 0.5, **inputs_rhd)
+    self.assertEqual(dh_rhd.desire, log.Desire.laneChangeRight)
+
+    # Left barrier (0.2 m clearance) -> left_lane_safe=False blocks BOTH overtake & nudgeless left lane change
+    blocked_model = _build_model_v2(left_edge_y=-2.0, right_edge_y=5.8)
+    inputs_blocked = extract_desire_inputs(sm, blocked_model, False)
+    self.assertFalse(inputs_blocked["left_lane_safe"])
+    self.assertTrue(inputs_blocked["right_lane_safe"])
+
+    dh_blocked = DesireHelper(params=self.params)
+    for _ in range(85):
+      dh_blocked.update(sm["carState"], True, 0.5, **inputs_blocked)
+    self.assertEqual(dh_blocked.desire, log.Desire.none)
+    assert dh_blocked.last_overtake_plan is not None
+    self.assertTrue(dh_blocked.last_overtake_plan.blocked_by_vision)
+
+    cs_left_blink = messaging.new_message("carState")
+    cs_left_blink.carState.vEgo = 20.0
+    cs_left_blink.carState.leftBlinker = True
+    sm.update_msgs(3.0, [cs_left_blink.as_reader(), radar_msg.as_reader()])
+    inputs_blink_blocked = extract_desire_inputs(sm, blocked_model, False)
+    dh_nud_blocked = DesireHelper(params=self.params)
+    for _ in range(25):
+      dh_nud_blocked.update(sm["carState"], True, 0.5, **inputs_blink_blocked)
+    self.assertEqual(dh_nud_blocked.desire, log.Desire.none)
 
 
 if __name__ == "__main__":

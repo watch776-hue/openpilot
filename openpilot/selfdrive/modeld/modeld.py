@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 from collections.abc import Callable, Mapping
+from typing import Any
 import base64
 import ctypes
 import gc
@@ -31,10 +32,12 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.params import Params
 from openpilot.common.hardware.usb import cable_connected, usb_host_connected
 from openpilot.common.filter_simple import FirstOrderFilter
+from openpilot.common.constants import CV
 from openpilot.common.realtime import config_realtime_process, DT_MDL
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.common.transformations.model import get_warp_matrix
+from openpilot.selfdrive.controls.lib.auto_overtake import evaluate_vision_lane_clearance
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, should_stop, smooth_value, get_curvature_from_plan
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
@@ -48,6 +51,34 @@ LAT_SMOOTH_SECONDS = 0.0
 LONG_SMOOTH_SECONDS = 0.3
 MIN_LAT_CONTROL_SPEED = 0.3
 BIG_MODEL_TIMEOUT = 60
+
+
+def extract_desire_inputs(sm: SubMaster, model_v2: Any, is_rhd: bool) -> dict[str, Any]:
+  cs = sm["carState"]
+  v_cruise_kph = float(getattr(cs, "vCruise", 0.0))
+  v_cruise = v_cruise_kph * CV.KPH_TO_MS if 0.0 < v_cruise_kph < 250.0 else 0.0
+
+  has_lead = False
+  v_lead = 0.0
+  d_lead = 100.0
+  if sm.seen.get("radarState", False):
+    lead = sm["radarState"].leadOne
+    has_lead = bool(lead.present)
+    v_lead = float(lead.vLead)
+    d_lead = float(lead.dRel)
+
+  left_lane_safe = evaluate_vision_lane_clearance(model_v2, "left")
+  right_lane_safe = evaluate_vision_lane_clearance(model_v2, "right")
+
+  return {
+    "v_cruise": v_cruise,
+    "has_lead": has_lead,
+    "v_lead": v_lead,
+    "d_lead": d_lead,
+    "left_lane_safe": left_lane_safe,
+    "right_lane_safe": right_lane_safe,
+    "rhd": bool(is_rhd),
+  }
 
 
 def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
@@ -315,7 +346,8 @@ def main(demo=False):
   pub_socks = ["modelV2", "drivingModelData", "cameraOdometry"] + (["chestnutGpuState"] if CHESTNUT else [])
   pm = PubMaster(pub_socks)
   sm = SubMaster(["deviceState", "carState", "narrowRoadCameraState", "extrinsicsCalibration", "driverMonitoringState",
-                  "carControl", "controlsState", "lateralDelay"])
+                  "carControl", "controlsState", "lateralDelay", "radarState"],
+                 ignore_alive=["radarState"], ignore_avg_freq=["radarState"])
 
   publish_state = PublishState()
   params = Params()
@@ -462,7 +494,19 @@ def main(demo=False):
       l_lane_change_prob = desire_state[log.Desire.laneChangeLeft]
       r_lane_change_prob = desire_state[log.Desire.laneChangeRight]
       lane_change_prob = l_lane_change_prob + r_lane_change_prob
-      DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob)
+      desire_inputs = extract_desire_inputs(sm, modelv2_send.modelV2, bool(is_rhd))
+      DH.update(
+        sm['carState'],
+        sm['carControl'].latActive,
+        lane_change_prob,
+        v_cruise=desire_inputs["v_cruise"],
+        has_lead=desire_inputs["has_lead"],
+        v_lead=desire_inputs["v_lead"],
+        d_lead=desire_inputs["d_lead"],
+        left_lane_safe=desire_inputs["left_lane_safe"],
+        right_lane_safe=desire_inputs["right_lane_safe"],
+        rhd=desire_inputs["rhd"],
+      )
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
 

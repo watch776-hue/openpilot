@@ -9,6 +9,7 @@ import raylib_nb as rl
 
 from opendbc.car.structs import car
 from opendbc.car.volkswagen.harness import classify_mqb_harness
+from openpilot.cereal import messaging
 from openpilot.common.params import Params
 from openpilot.selfdrive.controls.lib.auto_overtake import OvertakePlanResult
 from openpilot.selfdrive.controls.lib.proactive_longitudinal import compute_proactive_accel
@@ -21,7 +22,7 @@ from openpilot.selfdrive.ui.layouts.settings.audi_q3 import (
 )
 from openpilot.selfdrive.ui.layouts.settings.developer import DeveloperLayout
 from openpilot.selfdrive.ui.layouts.settings.settings import PanelType, SettingsLayout
-from openpilot.selfdrive.ui.onroad.audi_q3_hud import AudiQ3OnroadHud
+from openpilot.selfdrive.ui.onroad.audi_q3_hud import AudiQ3OnroadHud, AutoOvertakeHudIndicator
 from openpilot.selfdrive.ui.onroad.hud_renderer import HudRenderer
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app
@@ -208,6 +209,58 @@ class TestAudiQ3UI(unittest.TestCase):
     hud.render(rl.Rectangle(0, 0, 2160, 1080))
     hud_renderer.render(rl.Rectangle(0, 0, 2160, 1080))
     rl.end_drawing()
+
+  def test_b2_live_auto_overtake_hud_radar_state_present(self) -> None:
+    self._params.put_bool("HighwayAutoOvertake", True, block=True)
+    orig_sm = ui_state.sm
+    orig_started = ui_state.started
+    orig_started_frame = ui_state._started_frame
+    try:
+      live_sm = messaging.SubMaster(["carState", "radarState", "selfdriveState", "modelV2"])
+      cs_msg = messaging.new_message("carState")
+      cs_msg.carState.vEgo = 26.0
+      cs_msg.carState.vCruise = 110.0
+
+      radar_msg = messaging.new_message("radarState")
+      radar_msg.radarState.leadOne.present = True
+      radar_msg.radarState.leadOne.vLead = 20.0
+      radar_msg.radarState.leadOne.dRel = 35.0
+
+      sd_msg = messaging.new_message("selfdriveState")
+      sd_msg.selfdriveState.enabled = True
+
+      ui_state.sm = live_sm
+      ui_state.started = True
+      ui_state._started_frame = -1
+      live_sm.update_msgs(1.0, [cs_msg.as_reader(), radar_msg.as_reader(), sd_msg.as_reader()])
+
+      self.assertTrue(ui_state.received_since_started("carState"))
+      self.assertTrue(ui_state.received_since_started("radarState"))
+      self.assertTrue(ui_state.engaged)
+
+      indicator = AutoOvertakeHudIndicator(params=self._params)
+      seen_states: list[str] = []
+      for _ in range(85):
+        indicator._update_state()
+        self.assertIsNotNone(indicator.overtake_result, "overtake_result stayed None on live radarState")
+        assert indicator.overtake_result is not None
+        seen_states.append(indicator.overtake_result.state)
+
+      self.assertIn("countdown", seen_states)
+      self.assertIn("executing", seen_states)
+      assert indicator.overtake_result is not None
+      self.assertEqual(indicator.overtake_result.state, "executing")
+      self.assertEqual(indicator.overtake_result.desire, "laneChangeLeft")
+      self.assertIsNotNone(indicator.active_banner())
+
+      rl.begin_drawing()
+      rl.clear_background(rl.BLACK)
+      indicator.render(rl.Rectangle(55, 275, 620, 94))
+      rl.end_drawing()
+    finally:
+      ui_state.sm = orig_sm
+      ui_state.started = orig_started
+      ui_state._started_frame = orig_started_frame
 
 
 if __name__ == "__main__":

@@ -101,8 +101,9 @@ class DesireHelper:
       self.prev_one_blinker = one_blinker and lateral_active
       return
 
-    if not lateral_active or self.lane_change_timer > LANE_CHANGE_TIME_MAX:
-      if self._auto_overtake_active and self.lane_change_timer > LANE_CHANGE_TIME_MAX and overtake_res.state == "executing":
+    if not lateral_active or carstate.brakePressed or self.lane_change_timer > LANE_CHANGE_TIME_MAX:
+      if (self._auto_overtake_active and not carstate.brakePressed
+          and self.lane_change_timer > LANE_CHANGE_TIME_MAX and overtake_res.state == "executing"):
         self._auto_overtake_completed_for_window = True
       self.lane_change_state = LaneChangeState.off
       self.lane_change_direction = LaneChangeDirection.none
@@ -189,5 +190,5 @@ class DesireHelper:
         self.lane_change_direction = LaneChangeDirection.right
         self.lane_change_timer = 0.0
         self._auto_overtake_active = True
-    elif lateral_active and not one_blinker and nav_res.desire != "none":
+    elif lateral_active and not one_blinker and not carstate.brakePressed and nav_res.desire != "none":
       self.desire = _DESIRE_STR_TO_ENUM.get(nav_res.desire, log.Desire.none)

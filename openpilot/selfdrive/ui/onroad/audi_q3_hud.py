@@ -242,7 +242,7 @@ class AutoOvertakeHudIndicator(Widget):
       d_lead = 100.0
       if ui_state.received_since_started("radarState"):
         lead = ui_state.sm["radarState"].leadOne
-        has_lead = bool(lead.status)
+        has_lead = bool(lead.present)
         v_lead = float(lead.vLead)
         d_lead = float(lead.dRel)
 
