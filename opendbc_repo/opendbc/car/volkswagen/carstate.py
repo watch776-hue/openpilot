@@ -3,10 +3,21 @@ from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.volkswagen import mqbcan
 from opendbc.car.volkswagen.values import CAR, DBC, CanBus, NetworkLocation, TransmissionType, GearShifter, \
                                                       CarControllerParams, VolkswagenFlags
 
 ButtonType = structs.CarState.ButtonEvent.Type
+
+_MQB_SAFETY_RX_MAX_COUNTERS: dict[int, int | None] = {
+  0x0B2: None,  # MSG_ESP_19
+  0x09F: 15,    # MSG_LH_EPS_03
+  0x106: 15,    # MSG_ESP_05
+  0x120: 15,    # MSG_TSK_06
+  0x121: 15,    # MSG_MOTOR_20
+  0x3BE: None,  # MSG_MOTOR_14
+  0x12B: 15,    # MSG_GRA_ACC_01
+}
 
 
 class CarState(CarStateBase):
@@ -29,8 +40,75 @@ class CarState(CarStateBase):
     self.klr_stock_values = {}
     self.acc_type = 2 if (CP.openpilotLongitudinalControl or CP.carFingerprint == CAR.AUDI_Q3_MK2) else 0
     self.uds_radar_reawakened = False
+    self.pcm_controls_allowed = False
+    self.panda_alka_allowed = False
+    self._pcm_acc_main_on = False
+    self._pcm_vehicle_moving = False
+    self._pcm_cruise_engaged_prev = False
+    self._pcm_brake_switch = False
+    self._pcm_brake_pressure = False
+    self._pcm_brake_prev = False
+    self._pcm_rx_cnt_state: dict[int, tuple[int, int]] = {}
+    self._pcm_can_valid_seen = False
+    self._pcm_raw_step_done = False
     self.travel_assist_available = False
     self.curvature_meas = 0.
+
+  def update_mqb_pcm_from_raw_packets(self, can_packets) -> None:
+    pt_bus = CanBus(self.CP).pt
+    entries = (
+      can_packets if (can_packets and isinstance(can_packets[0], (list, tuple)))
+      else ([can_packets] if can_packets else [])
+    )
+    for entry in entries:
+      frames = entry[1] if len(entry) >= 2 else ()
+      for msg in frames:
+        addr, dat, src = msg
+        whitelisted = (src == pt_bus and len(dat) == 8 and addr in _MQB_SAFETY_RX_MAX_COUNTERS)
+        valid = True
+        if whitelisted:
+          max_cnt = _MQB_SAFETY_RX_MAX_COUNTERS[addr]
+          if max_cnt is not None:
+            valid_crc = mqbcan.volkswagen_mqb_meb_checksum(addr, None, bytearray(dat)) == dat[0]
+            cnt = dat[1] & 0x0F
+            last_cnt, wrong_cnt = self._pcm_rx_cnt_state.get(addr, (0, 0))
+            expected_cnt = (last_cnt + 1) % (max_cnt + 1)
+            wrong_cnt = min(5, max(0, wrong_cnt + (-1 if cnt == expected_cnt else 1)))
+            self._pcm_rx_cnt_state[addr] = (cnt, wrong_cnt)
+            valid = bool(valid_crc and wrong_cnt < 5)
+
+          if not valid:
+            self.pcm_controls_allowed = False
+            self._pcm_acc_main_on = False
+          else:
+            if addr == 0x0B2:  # ESP_19 wheel speeds
+              self._pcm_vehicle_moving = any(int.from_bytes(dat[i:i + 2], "little") > 0 for i in range(0, 8, 2))
+            elif addr == 0x120:  # TSK_06
+              tsk_status = dat[3] & 0x07
+              cruise_engaged = tsk_status in (3, 4, 5)
+              self._pcm_acc_main_on = cruise_engaged or (tsk_status == 2)
+              if not cruise_engaged:
+                self.pcm_controls_allowed = False
+              if cruise_engaged and not self._pcm_cruise_engaged_prev:
+                self.pcm_controls_allowed = True
+              self._pcm_cruise_engaged_prev = cruise_engaged
+              if not self._pcm_acc_main_on:
+                self.pcm_controls_allowed = False
+            elif addr == 0x12B:  # GRA_ACC_01.GRA_Abbrechen (bit 13)
+              if (dat[1] >> 5) & 0x01:
+                self.pcm_controls_allowed = False
+            elif addr == 0x3BE:  # Motor_14.MO_Fahrer_bremst (bit 28)
+              self._pcm_brake_switch = bool((dat[3] >> 4) & 0x01)
+            elif addr == 0x106:  # ESP_05.ESP_Fahrer_bremst (bit 26)
+              self._pcm_brake_pressure = bool((dat[3] >> 2) & 0x01)
+
+        brake_pressed = self._pcm_brake_switch or self._pcm_brake_pressure
+        if brake_pressed and (not self._pcm_brake_prev or self._pcm_vehicle_moving):
+          self.pcm_controls_allowed = False
+        self._pcm_brake_prev = brake_pressed
+
+    self.panda_alka_allowed = bool(self._pcm_acc_main_on and self._pcm_vehicle_moving)
+    self._pcm_raw_step_done = True
 
   @staticmethod
   def _dedupe_parsers(parsers) -> list[CANParser]:
@@ -231,6 +309,30 @@ class CarState(CarStateBase):
     ldw_02 = self._get_fresh_msg_vl((cam_cp,), "LDW_02") if self.CP.networkLocation == NetworkLocation.fwdCamera else None
     self.ldw_stock_values = ldw_02 if ldw_02 is not None else {}
     self.gra_stock_values = pt_cp.vl["GRA_ACC_01"]
+
+    if not self._pcm_raw_step_done:
+      cruise_engaged = bool(ret.cruiseState.enabled)
+      cruise_available = bool(ret.cruiseState.available)
+      gra_cancel = bool(self.gra_stock_values.get("GRA_Abbrechen", 0)) if isinstance(self.gra_stock_values, dict) else False
+      vehicle_moving = bool(ret.vEgoRaw > 0)
+      if not cruise_engaged or not cruise_available:
+        self.pcm_controls_allowed = False
+      elif cruise_engaged and not self._pcm_cruise_engaged_prev and not ret.brakePressed and not gra_cancel:
+        self.pcm_controls_allowed = True
+      self._pcm_cruise_engaged_prev = cruise_engaged
+      if gra_cancel or (ret.brakePressed and (not self._pcm_brake_prev or vehicle_moving)):
+        self.pcm_controls_allowed = False
+      self._pcm_brake_prev = bool(ret.brakePressed)
+      self._pcm_acc_main_on = cruise_available
+      self._pcm_vehicle_moving = vehicle_moving
+      self.panda_alka_allowed = bool(cruise_available and vehicle_moving)
+
+    raw_tracked = self._pcm_raw_step_done
+    self._pcm_raw_step_done = False
+    if ret.accFaulted or ((not raw_tracked or self._pcm_can_valid_seen) and (not ret.cruiseState.enabled or not ret.cruiseState.available)):
+      self.pcm_controls_allowed = False
+    if ((not raw_tracked or self._pcm_can_valid_seen) and not ret.cruiseState.available) or (self._pcm_can_valid_seen and ret.vEgoRaw <= 0):
+      self.panda_alka_allowed = False
 
     ret.buttonEvents = self.create_button_events(pt_cp, self.CCP.BUTTONS)
 

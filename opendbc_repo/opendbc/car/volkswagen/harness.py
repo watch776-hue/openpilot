@@ -15,6 +15,7 @@ class AudiQ3HarnessMode(IntEnum):
 
 
 VALID_BUS_INDICES = (0, 1, 2)
+VALID_TOPOLOGY_IDS = ("T1", "T2", "T3", "T4", "T5", "T_RADARLESS")
 
 # Core MQB Gateway / Powertrain / Extended CAN messages present on pt_bus
 CORE_PT_MARKERS = frozenset({
@@ -224,10 +225,17 @@ def classify_mqb_harness(
     silenced = False
 
   elif mode == AudiQ3HarnessMode.CAMERA_UDS_DISABLE:
-    topology_id = "T1"
-    pt_bus, cam_bus, radar_bus = 0, 2, 0
-    silenced = bool(uds_radar_silenced)
-    longitudinal_tier = 2 if silenced else 3
+    if bool(s2 & CORE_PT_MARKERS) and not bool(s0 & CORE_PT_MARKERS):
+      topology_id = "T5"
+      pt_bus, cam_bus = 2, 0
+      silenced = bool(uds_radar_silenced)
+      radar_bus = None if (silenced and not bool((s0 | s1 | s2) & RADAR_MARKERS)) else 2
+      longitudinal_tier = 2 if silenced else 3
+    else:
+      topology_id = "T1"
+      pt_bus, cam_bus, radar_bus = 0, 2, 0
+      silenced = bool(uds_radar_silenced)
+      longitudinal_tier = 2 if silenced else 3
 
   elif mode == AudiQ3HarnessMode.CAMERA_STOCK_ACC_SMART_SPEED:
     topology_id = "T1"
@@ -247,20 +255,24 @@ def classify_mqb_harness(
       # T5: Reversed Bus 0 / Bus 2 orientation (gateway PT/Extended CAN on Bus 2, camera on Bus 0)
       topology_id = "T5"
       pt_bus, cam_bus = 2, 0
-      if RADAR_PRIMARY_ADDR in s2:
+      if RADAR_PRIMARY_ADDR in s2 or (bool(s2 & RADAR_MARKERS) and not bool((s0 | s1) & RADAR_MARKERS)):
         radar_bus = 2
         silenced = bool(uds_opt_in and uds_radar_silenced)
         longitudinal_tier = 2 if silenced else 3
-      elif (RADAR_PRIMARY_ADDR in s1) or (0x117 in s1):
+      elif (RADAR_PRIMARY_ADDR in s1) or bool(s1 & RADAR_MARKERS):
         radar_bus = 1
         longitudinal_tier = 1
         silenced = False
-      elif uds_opt_in and uds_radar_silenced and not bool(s0 & RADAR_MARKERS):
-        radar_bus = 2
+      elif (RADAR_PRIMARY_ADDR in s0) or bool(s0 & RADAR_MARKERS):
+        radar_bus = 0
+        longitudinal_tier = 1
+        silenced = False
+      elif uds_radar_silenced:
+        radar_bus = None
         longitudinal_tier = 2
         silenced = True
       else:
-        radar_bus = 0
+        radar_bus = None
         longitudinal_tier = 1
         silenced = False
 
@@ -298,8 +310,15 @@ def classify_mqb_harness(
       longitudinal_tier = 1
       silenced = False
 
-    elif uds_opt_in and uds_radar_silenced:
-      # T1 after UDS 0x757->0x7C1 silenced 0x122 on Bus 0
+    elif bool(s0 & RADAR_MARKERS):
+      # T1: Secondary J428 radar markers still present on Bus 0
+      topology_id = "T1"
+      pt_bus, cam_bus, radar_bus = 0, 2, 0
+      silenced = False
+      longitudinal_tier = 3
+
+    elif uds_opt_in and uds_radar_silenced and (bool(s0 & CORE_PT_MARKERS) or bool(s2 & CAMERA_MARKERS)):
+      # T1 after UDS 0x757->0x7C1 silenced all radar markers on Bus 0
       topology_id = "T1"
       pt_bus, cam_bus, radar_bus = 0, 2, 0
       longitudinal_tier = 2
@@ -409,7 +428,7 @@ def deserialize_detected_topology(raw: str | bytes | Mapping[str, Any]) -> MQBHa
   if isinstance(raw, (str, bytes)):
     try:
       data = json.loads(raw)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError) as exc:
       raise ValueError(f"Malformed AudiQ3DetectedTopology JSON: {exc}") from exc
   elif isinstance(raw, Mapping):
     data = raw
@@ -419,28 +438,63 @@ def deserialize_detected_topology(raw: str | bytes | Mapping[str, Any]) -> MQBHa
   if not isinstance(data, Mapping):
     raise ValueError("AudiQ3DetectedTopology JSON must be an object")
 
-  bus_addrs = _normalize_bus_addrs(data.get("bus_addrs", {}))
+  required_keys = ("topology_id", "pt_bus", "cam_bus", "longitudinal_tier")
+  missing = [k for k in required_keys if k not in data]
+  if missing:
+    raise ValueError(f"Missing required keys in AudiQ3DetectedTopology: {missing}")
+
+  topology_id = data["topology_id"]
+  if not isinstance(topology_id, str) or topology_id not in VALID_TOPOLOGY_IDS:
+    raise ValueError(f"Invalid topology_id in AudiQ3DetectedTopology: {topology_id!r}")
+
+  pt_bus = data["pt_bus"]
+  if isinstance(pt_bus, bool) or not isinstance(pt_bus, int) or pt_bus not in (0, 2):
+    raise ValueError(f"Invalid pt_bus in AudiQ3DetectedTopology: {pt_bus!r}")
+
+  cam_bus = data["cam_bus"]
+  if isinstance(cam_bus, bool) or not isinstance(cam_bus, int) or cam_bus not in (0, 2) or pt_bus == cam_bus:
+    raise ValueError(f"Invalid cam_bus in AudiQ3DetectedTopology: {cam_bus!r} (pt_bus={pt_bus!r})")
+
+  longitudinal_tier = data["longitudinal_tier"]
+  if isinstance(longitudinal_tier, bool) or not isinstance(longitudinal_tier, int) or longitudinal_tier not in (1, 2, 3):
+    raise ValueError(f"Invalid longitudinal_tier in AudiQ3DetectedTopology: {longitudinal_tier!r}")
+
   harness_mode = data.get("harness_mode", 0)
   if isinstance(harness_mode, bool) or not isinstance(harness_mode, int) or harness_mode not in range(6):
     raise ValueError(f"Invalid harness_mode in AudiQ3DetectedTopology: {harness_mode!r}")
 
-  radar_bus = data.get("radar_bus")
+  radar_bus = data.get("radar_bus", None)
   if radar_bus is not None:
-    radar_bus = _normalize_bus_index(radar_bus)
+    if isinstance(radar_bus, bool) or not isinstance(radar_bus, int) or radar_bus not in VALID_BUS_INDICES:
+      raise ValueError(f"Invalid radar_bus in AudiQ3DetectedTopology: {radar_bus!r}")
 
-  bsm_bus = data.get("bsm_bus")
+  bsm_bus = data.get("bsm_bus", None)
   if bsm_bus is not None:
-    bsm_bus = _normalize_bus_index(bsm_bus)
+    if isinstance(bsm_bus, bool) or not isinstance(bsm_bus, int) or bsm_bus not in VALID_BUS_INDICES:
+      raise ValueError(f"Invalid bsm_bus in AudiQ3DetectedTopology: {bsm_bus!r}")
+
+  uds_radar_silenced = data.get("uds_radar_silenced", False)
+  if not isinstance(uds_radar_silenced, bool):
+    raise ValueError(f"Invalid uds_radar_silenced in AudiQ3DetectedTopology: {uds_radar_silenced!r}")
+
+  summary_zh_tw = data.get("summary_zh_tw", "")
+  if not isinstance(summary_zh_tw, str):
+    raise ValueError(f"Invalid summary_zh_tw in AudiQ3DetectedTopology: {summary_zh_tw!r}")
+
+  if "openpilot_longitudinal_enabled" in data and not isinstance(data["openpilot_longitudinal_enabled"], bool):
+    raise ValueError(f"Invalid openpilot_longitudinal_enabled in AudiQ3DetectedTopology: {data['openpilot_longitudinal_enabled']!r}")
+
+  bus_addrs = _normalize_bus_addrs(data.get("bus_addrs", {}))
 
   return MQBHarnessTopology(
-    topology_id=str(data["topology_id"]),
+    topology_id=topology_id,
     harness_mode=harness_mode,
-    pt_bus=_normalize_bus_index(data["pt_bus"]),
-    cam_bus=_normalize_bus_index(data["cam_bus"]),
+    pt_bus=pt_bus,
+    cam_bus=cam_bus,
     radar_bus=radar_bus,
     bsm_bus=bsm_bus,
-    longitudinal_tier=int(data["longitudinal_tier"]),
-    uds_radar_silenced=bool(data.get("uds_radar_silenced", False)),
+    longitudinal_tier=longitudinal_tier,
+    uds_radar_silenced=uds_radar_silenced,
     bus_addrs=bus_addrs,
-    summary_zh_tw=str(data.get("summary_zh_tw", "")),
+    summary_zh_tw=summary_zh_tw,
   )

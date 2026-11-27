@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import time
@@ -9,7 +10,13 @@ from opendbc.car.disable_ecu import disable_ecu
 from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.volkswagen.carcontroller import CarController
 from opendbc.car.volkswagen.carstate import CarState
-from opendbc.car.volkswagen.harness import AudiQ3HarnessMode, classify_mqb_harness
+from opendbc.car.volkswagen.harness import (
+  CAMERA_MARKERS,
+  CORE_PT_MARKERS,
+  RADAR_MARKERS,
+  AudiQ3HarnessMode,
+  classify_mqb_harness,
+)
 from opendbc.car.volkswagen.radar_interface import RadarInterface
 from opendbc.car.volkswagen.values import (
   CAR,
@@ -24,6 +31,7 @@ from opendbc.car.volkswagen.values import (
 
 RADAR_UDS_TX_ADDR = 0x757
 RADAR_ACC_06_ADDR = 0x122
+MOTION_CHECK_PT_ADDRS = frozenset({0x0B2, 0x0FD, 0x121, 0x30B})
 
 
 def _read_param_raw(key: str) -> str | None:
@@ -144,6 +152,25 @@ def _read_int_param(key: str, env_vars: tuple[str, ...], default: int, valid_ran
   return default
 
 
+def _resolve_uds_silenced_hint(default: bool, docs: bool = False) -> bool:
+  if docs:
+    return False
+  for env_var in ("AUDI_Q3_UDS_SILENCED", "AudiQ3UdsRadarSilenced"):
+    env_val = os.environ.get(env_var)
+    if env_val is not None and env_val.strip() != "":
+      return env_val.strip().lower() not in ("0", "false", "no", "off")
+
+  raw_topo = _read_param_raw("AudiQ3DetectedTopology")
+  if raw_topo:
+    try:
+      parsed = json.loads(raw_topo)
+      if isinstance(parsed, dict) and isinstance(parsed.get("uds_radar_silenced"), bool):
+        return parsed["uds_radar_silenced"]
+    except Exception:
+      pass
+  return default
+
+
 def _downgrade_cp_to_tier3(CP: structs.CarParams) -> None:
   try:
     CP.openpilotLongitudinalControl = False
@@ -160,6 +187,36 @@ def _downgrade_cp_to_tier3(CP: structs.CarParams) -> None:
       )
   except Exception:
     carlog.exception("Failed to downgrade CarParams to Tier 3 in-place")
+
+
+def _upgrade_cp_to_tier2(CP: structs.CarParams) -> None:
+  try:
+    CP.openpilotLongitudinalControl = True
+    CP.pcmCruise = False
+    if CP.carFingerprint == CAR.AUDI_Q3_MK2:
+      CP.alphaLongitudinalAvailable = True
+    CP.networkLocation = NetworkLocation.fwdCamera
+    cleared_flags = int(CP.flags) & ~int(
+      VolkswagenFlags.SMART_GRA_FALLBACK | VolkswagenFlags.RADAR_ISOLATED | VolkswagenFlags.RADAR_BUS1
+    )
+    CP.flags = int(cleared_flags | int(VolkswagenFlags.UDS_RADAR_DISABLE | VolkswagenFlags.RADARLESS))
+    if len(CP.safetyConfigs) > 0:
+      cfg = CP.safetyConfigs[-1]
+      cleared_safety = int(cfg.safetyParam) & ~int(VolkswagenSafetyFlags.RADAR_BUS1)
+      cfg.safetyParam = int(
+        cleared_safety | int(VolkswagenSafetyFlags.LONG_CONTROL | VolkswagenSafetyFlags.AEB_SPOOF)
+      )
+  except Exception:
+    carlog.exception("Failed to upgrade CarParams to Tier 2 in-place")
+
+
+def _packets_have_pt_motion_source(can_packets, pt_bus: int) -> bool:
+  for packet in can_packets:
+    for msg in packet:
+      addr, dat, src = msg
+      if src == pt_bus and len(dat) >= 8 and addr in MOTION_CHECK_PT_ADDRS:
+        return True
+  return False
 
 
 def _packets_indicate_motion_or_gas(can_packets, pt_bus: int) -> bool:
@@ -294,11 +351,28 @@ class CarInterface(CarInterfaceBase):
           default=False,
           docs=docs,
         )
+        s0, s1, s2 = set(local_bus_addrs[0]), set(local_bus_addrs[1]), set(local_bus_addrs[2])
+        is_swapped = bool(s2 & CORE_PT_MARKERS) and not bool(s0 & CORE_PT_MARKERS)
+        pt_bus_local = (
+          2 if (is_swapped and q3_harness_mode in (AudiQ3HarnessMode.AUTO, AudiQ3HarnessMode.CAMERA_UDS_DISABLE))
+          else 0
+        )
+        pt_has_live_radar = RADAR_ACC_06_ADDR in local_bus_addrs[pt_bus_local]
+        has_any_radar_markers = bool((s0 | s1 | s2) & RADAR_MARKERS)
+        has_live_mqb_traffic = bool((s0 | s2) & (CORE_PT_MARKERS | CAMERA_MARKERS))
+
+        if pt_has_live_radar or has_any_radar_markers or not has_live_mqb_traffic:
+          q3_uds_silenced = False
+        elif q3_harness_mode == AudiQ3HarnessMode.CAMERA_UDS_DISABLE or q3_uds_opt_in:
+          q3_uds_silenced = _resolve_uds_silenced_hint(default=True, docs=docs)
+        else:
+          q3_uds_silenced = False
+
         q3_topology = classify_mqb_harness(
           local_bus_addrs,
           harness_mode=q3_harness_mode,
           uds_opt_in=q3_uds_opt_in,
-          uds_radar_silenced=False,
+          uds_radar_silenced=q3_uds_silenced,
         )
         pt_bus = offset + q3_topology.pt_bus
         cam_bus = offset + q3_topology.cam_bus
@@ -384,12 +458,8 @@ class CarInterface(CarInterfaceBase):
         safety_configs[0].safetyParam |= VolkswagenSafetyFlags.ALWAYS_ON_LATERAL.value
 
       pt_has_live_radar = RADAR_ACC_06_ADDR in q3_topology.bus_addrs[q3_topology.pt_bus]
-      wants_tier2_uds = (
-        q3_harness_mode == AudiQ3HarnessMode.CAMERA_UDS_DISABLE
-        or (q3_topology.longitudinal_tier != 1 and q3_uds_opt_in and (q3_topology.topology_id == "T1" or pt_has_live_radar))
-      )
 
-      if wants_tier2_uds:
+      if q3_topology.longitudinal_tier == 2 and not pt_has_live_radar:
         ret.networkLocation = NetworkLocation.fwdCamera
         ret.flags |= (VolkswagenFlags.UDS_RADAR_DISABLE.value | VolkswagenFlags.RADARLESS.value)
         ret.openpilotLongitudinalControl = True
@@ -415,7 +485,7 @@ class CarInterface(CarInterfaceBase):
           if q3_topology.radar_bus is None:
             safety_configs[0].safetyParam |= VolkswagenSafetyFlags.AEB_SPOOF.value
       else:
-        # Tier 3 safe fallback: live 0x122 on pt_bus without UDS radar silence -> disarm LONG_CONTROL
+        # Tier 3 safe fallback: live 0x122 on pt_bus without confirmed UDS radar silence -> disarm LONG_CONTROL
         ret.networkLocation = NetworkLocation.fwdCamera
         ret.flags |= VolkswagenFlags.SMART_GRA_FALLBACK.value
         ret.openpilotLongitudinalControl = False
@@ -487,11 +557,34 @@ class CarInterface(CarInterfaceBase):
     )
 
     if not is_reenable:
-      # 1. Parked safety gate: refuse UDS radar disable if vehicle is moving or gas pedal is pressed
-      initial_packets = _safe_can_recv(can_recv, wait_for_one=False)
-      if not initial_packets:
-        initial_packets = _safe_can_recv(can_recv, wait_for_one=True)
-      if _packets_indicate_motion_or_gas(initial_packets, pt_bus):
+      # 1. Parked safety gate: drain/poll multi-bus packets until pt_bus speed/gas frame is checked
+      collected_packets = []
+      batch = _safe_can_recv(can_recv, wait_for_one=False)
+      if batch:
+        collected_packets.extend(batch)
+
+      empty_polls = 0
+      poll_deadline = time.monotonic() + 0.05
+      for _ in range(10):
+        if _packets_indicate_motion_or_gas(collected_packets, pt_bus):
+          break
+        if _packets_have_pt_motion_source(collected_packets, pt_bus):
+          extra = _safe_can_recv(can_recv, wait_for_one=False)
+          if extra:
+            collected_packets.extend(extra)
+          break
+        polled = _safe_can_recv(can_recv, wait_for_one=True)
+        if polled:
+          collected_packets.extend(polled)
+          empty_polls = 0
+        else:
+          empty_polls += 1
+          if empty_polls >= 3:
+            break
+        if time.monotonic() >= poll_deadline:
+          break
+
+      if _packets_indicate_motion_or_gas(collected_packets, pt_bus):
         carlog.error("Refusing Tier 2 UDS radar disable on 0x757: vehicle is moving or gas pressed; downgrading to Tier 3")
         _downgrade_cp_to_tier3(CP)
         return False
@@ -521,21 +614,10 @@ class CarInterface(CarInterfaceBase):
     if is_reenable:
       return True
 
-    # Ensure CP reflects active Tier 2 state if caller passed a T1 CarParams with live opt-in
-    try:
-      CP.openpilotLongitudinalControl = True
-      CP.pcmCruise = False
-      CP.flags = int(int(CP.flags) | int(VolkswagenFlags.UDS_RADAR_DISABLE | VolkswagenFlags.RADARLESS))
-      if len(CP.safetyConfigs) > 0:
-        cfg = CP.safetyConfigs[-1]
-        cfg.safetyParam = int(int(cfg.safetyParam) | int(VolkswagenSafetyFlags.LONG_CONTROL | VolkswagenSafetyFlags.AEB_SPOOF))
-    except Exception:
-      pass
-
     # Send immediate TesterPresent keepalive (0x3E 0x80) to hold J428 in diagnostic session
     can_send([make_tester_present_msg(RADAR_UDS_TX_ADDR, pt_bus, suppress_response=True)])
 
-    # 3. Verify 0x122 (ACC_06) cessation on pt_bus after flushing pre-knockout buffered frames
+    # 3. Verify 0x122 (ACC_06) cessation on pt_bus BEFORE mutating CP to Tier 2
     _safe_can_recv(can_recv, wait_for_one=False)
     deadline = time.monotonic() + 0.10
     empty_polls = 0
@@ -557,12 +639,21 @@ class CarInterface(CarInterfaceBase):
       if time.monotonic() >= deadline:
         break
 
+    # 4. Upgrade CP to Tier 2 in-place (clearing SMART_GRA_FALLBACK) ONLY after 0x122 cessation is confirmed
+    _upgrade_cp_to_tier2(CP)
     return True
 
   @staticmethod
   def deinit(CP: structs.CarParams, can_recv, can_send) -> None:
-    if (CP.flags & VolkswagenFlags.UDS_RADAR_DISABLE) or any(
-      cfg.safetyParam & VolkswagenSafetyFlags.AEB_SPOOF for cfg in CP.safetyConfigs
+    has_uds_flag = bool(CP.flags & VolkswagenFlags.UDS_RADAR_DISABLE)
+    is_gateway_radarless = bool(
+      (CP.flags & VolkswagenFlags.RADARLESS)
+      and not has_uds_flag
+      and CP.networkLocation == NetworkLocation.gateway
+    )
+    if has_uds_flag or (
+      not is_gateway_radarless
+      and any(cfg.safetyParam & VolkswagenSafetyFlags.AEB_SPOOF for cfg in CP.safetyConfigs)
     ):
       communication_control = bytes([
         uds.SERVICE_TYPE.COMMUNICATION_CONTROL,
@@ -572,6 +663,10 @@ class CarInterface(CarInterfaceBase):
       CarInterface.init(CP, can_recv, can_send, communication_control=communication_control)
 
   def update(self, can_packets) -> structs.CarState:
+    is_mqb = not bool(self.CP.flags & (VolkswagenFlags.MEB | VolkswagenFlags.PQ | VolkswagenFlags.MLB))
+    if is_mqb:
+      self.CS.update_mqb_pcm_from_raw_packets(can_packets)
+
     if CanBus(self.CP).radar is None:
       pt_bus = CanBus(self.CP).pt
       entries = can_packets if (can_packets and isinstance(can_packets[0], (list, tuple))) else ([can_packets] if can_packets else [])
@@ -582,4 +677,24 @@ class CarInterface(CarInterfaceBase):
           if src == pt_bus and addr == RADAR_ACC_06_ADDR:
             self.CS.uds_radar_reawakened = True
             break
-    return super().update(can_packets)
+
+    ret = super().update(can_packets)
+    if is_mqb:
+      if ret.canValid:
+        self.CS._pcm_can_valid_seen = True
+      if (
+        (self.CS._pcm_can_valid_seen and not ret.canValid)
+        or ret.canTimeout
+        or ret.accFaulted
+        or (self.CS._pcm_can_valid_seen and (not ret.cruiseState.enabled or not ret.cruiseState.available))
+      ):
+        self.CS.pcm_controls_allowed = False
+      if (
+        (self.CS._pcm_can_valid_seen and not ret.canValid)
+        or ret.canTimeout
+        or (self.CS._pcm_can_valid_seen and not ret.cruiseState.available)
+        or ret.vEgoRaw <= 0
+      ):
+        self.CS.panda_alka_allowed = False
+
+    return ret

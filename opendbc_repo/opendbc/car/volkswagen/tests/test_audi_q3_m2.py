@@ -1,5 +1,7 @@
 import json
+import math
 import os
+import random
 import tempfile
 import unittest
 from pathlib import Path
@@ -77,6 +79,7 @@ class MQBCanPlant:
     left_bsm: bool = False,
     right_bsm: bool = False,
     stock_hca_cam: bool = True,
+    gra_cancel: bool = False,
   ) -> list[CanData]:
     i = self.step_idx
     msgs: list[CanData] = []
@@ -125,6 +128,7 @@ class MQBCanPlant:
     if i % 3 == 0:
       msgs.append(self.packer.make_can_msg("GRA_ACC_01", self.pt_bus, {
         "GRA_Hauptschalter": 1 if tsk_status in (2, 3, 4, 5) else 0,
+        "GRA_Abbrechen": 1 if gra_cancel else 0,
       }))
 
     # 10Hz PT messages: Motor_14, Gateway_72, Gateway_73, Airbag_02, Blinkmodi_02
@@ -342,6 +346,58 @@ class TestAudiQ3HarnessTopologyEngine(unittest.TestCase):
 
     restored = deserialize_detected_topology(as_json)
     self.assertEqual(restored, topo)
+
+    # Swapped T5 zero-radar classification under uds_radar_silenced=True vs False (Defect #2)
+    t5_no_radar = {0: self.CAM_BASE, 1: [], 2: self.PT_BASE + [0x30F]}
+    t5_silenced = classify_mqb_harness(t5_no_radar, harness_mode=0, uds_opt_in=True, uds_radar_silenced=True)
+    self.assertEqual((t5_silenced.topology_id, t5_silenced.pt_bus, t5_silenced.cam_bus, t5_silenced.radar_bus), ("T5", 2, 0, None))
+    self.assertEqual((t5_silenced.longitudinal_tier, t5_silenced.uds_radar_silenced), (2, True))
+
+    t5_mode3 = classify_mqb_harness(t5_no_radar, harness_mode=AudiQ3HarnessMode.CAMERA_UDS_DISABLE, uds_radar_silenced=True)
+    self.assertEqual((t5_mode3.topology_id, t5_mode3.pt_bus, t5_mode3.cam_bus, t5_mode3.longitudinal_tier), ("T5", 2, 0, 2))
+
+    t5_radarless = classify_mqb_harness(t5_no_radar, harness_mode=0, uds_opt_in=False, uds_radar_silenced=False)
+    self.assertEqual((t5_radarless.topology_id, t5_radarless.radar_bus, t5_radarless.longitudinal_tier), ("T5", None, 1))
+
+    # Strict ValueError validation on malformed/missing/wrong-type/bool/out-of-range fields (Defect #6)
+    base_valid = detected_topology_to_dict(topo)
+    bad_topology_payloads = [
+      "{}",
+      "[]",
+      "null",
+      "{bad_json",
+      123,
+      {k: v for k, v in base_valid.items() if k != "topology_id"},
+      {k: v for k, v in base_valid.items() if k != "longitudinal_tier"},
+      {k: v for k, v in base_valid.items() if k != "pt_bus"},
+      {k: v for k, v in base_valid.items() if k != "cam_bus"},
+      {**base_valid, "topology_id": "T99"},
+      {**base_valid, "topology_id": 1},
+      {**base_valid, "longitudinal_tier": None},
+      {**base_valid, "longitudinal_tier": True},
+      {**base_valid, "longitudinal_tier": 0},
+      {**base_valid, "longitudinal_tier": 99},
+      {**base_valid, "pt_bus": True},
+      {**base_valid, "pt_bus": 1},
+      {**base_valid, "cam_bus": False},
+      {**base_valid, "cam_bus": 1},
+      {**base_valid, "pt_bus": 0, "cam_bus": 0},
+      {**base_valid, "radar_bus": True},
+      {**base_valid, "radar_bus": 3},
+      {**base_valid, "bsm_bus": False},
+      {**base_valid, "bsm_bus": -1},
+      {**base_valid, "harness_mode": True},
+      {**base_valid, "harness_mode": 6},
+      {**base_valid, "uds_radar_silenced": 1},
+      {**base_valid, "uds_radar_silenced": "true"},
+      {**base_valid, "summary_zh_tw": 42},
+      {**base_valid, "openpilot_longitudinal_enabled": "yes"},
+      {**base_valid, "bus_addrs": None},
+      {**base_valid, "bus_addrs": {"9": [0x120]}},
+    ]
+    for bad_payload in bad_topology_payloads:
+      with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_payload!r}"):
+        deserialize_detected_topology(bad_payload)  # type: ignore[arg-type]
 
   def test_safety_flags_and_canbus_offsets_and_capnp_roundtrip(self):
     self.assertEqual(VolkswagenSafetyFlags.LONG_CONTROL.value, 1)
@@ -581,14 +637,21 @@ class TestAudiQ3Tier1LongitudinalCoSim(unittest.TestCase):
 class TestAudiQ3Tier2UdsDisableAndSpoof(unittest.TestCase):
   """F6: disable_ecu rx_offset=0x6a (0x757->0x7C1), parked init/fallback, and Tier 2 ACC_10/15 + TesterPresent."""
 
-  def _make_tier2_cp(self) -> structs.CarParams:
+  def _make_tier2_pre_knockout_cp(self) -> structs.CarParams:
     fp = gen_empty_fingerprint()
     fp[0] = {a: 8 for a in (0x086, 0x09F, 0x0AD, 0x0B2, 0x0FD, 0x106, 0x120, 0x121, 0x122, 0x12B, 0x3BE)}
     fp[2] = {0x126: 8, 0x397: 8}
     with patch.dict(os.environ, {"AUDI_Q3_HARNESS_MODE": "3"}):
       return CarInterface.get_params(CAR.AUDI_Q3_MK2, fp, [], alpha_long=True, is_release=True, docs=False)
 
-  def test_disable_ecu_vw_rx_offset_0x6a(self):
+  def _make_tier2_cp(self) -> structs.CarParams:
+    fp = gen_empty_fingerprint()
+    fp[0] = {a: 8 for a in (0x086, 0x09F, 0x0AD, 0x0B2, 0x0FD, 0x106, 0x120, 0x121, 0x12B, 0x3BE)}
+    fp[2] = {0x126: 8, 0x397: 8}
+    with patch.dict(os.environ, {"AUDI_Q3_HARNESS_MODE": "3"}):
+      return CarInterface.get_params(CAR.AUDI_Q3_MK2, fp, [], alpha_long=True, is_release=True, docs=False)
+
+  def test_disable_ecu_vw_rx_offset_0x6a_and_nrc_rejection(self):
     tx_log: list[CanData] = []
     rx_queue: list[list[CanData]] = []
 
@@ -614,83 +677,217 @@ class TestAudiQ3Tier2UdsDisableAndSpoof(unittest.TestCase):
     self.assertTrue(tx_log[0].dat.startswith(b"\x02\x10\x03"))
     self.assertTrue(any(m.address == 0x757 and m.dat.startswith(b"\x03\x28\x83\x01") for m in tx_log))
 
-  def test_car_interface_init_parked_success_and_deinit(self):
-    CP = self._make_tier2_cp()
-    self.assertTrue(CP.openpilotLongitudinalControl)
-    self.assertTrue(bool(CP.flags & VolkswagenFlags.UDS_RADAR_DISABLE))
+    # Defect #4: UDS Negative Response 0x7F 0x28 0x22 on 0x7C1 MUST fail disable_ecu after retries
+    nrc_rx: list[list[CanData]] = []
 
-    packer = CANPacker("vw_mqb")
-    parked_esp = packer.make_can_msg("ESP_19", 0, {})
-    tx_log: list[CanData] = []
-    rx_queue: list[list[CanData]] = [[parked_esp]]
-
-    def can_send(msgs):
+    def nrc_send(msgs):
       for m in msgs:
-        tx_log.append(m)
         if m.address == 0x757 and m.dat.startswith(b"\x02\x10\x03"):
-          rx_queue.append([CanData(0x7C1, b"\x06\x50\x03\x00\x32\x01\xf4\x00", 0)])
+          nrc_rx.append([CanData(0x7C1, b"\x06\x50\x03\x00\x32\x01\xf4\x00", 0)])
+        elif m.address == 0x757 and m.dat.startswith(b"\x03\x28\x83\x01"):
+          nrc_rx.append([CanData(0x7C1, b"\x03\x7f\x28\x22\x00\x00\x00\x00", 0)])
 
-    def can_recv(wait_for_one=False):
-      if rx_queue:
-        return [rx_queue.pop(0)]
-      return []
-
-    self.assertTrue(CarInterface.init(CP, can_recv, can_send))
-    self.assertTrue(CP.openpilotLongitudinalControl)
-    self.assertFalse(CP.pcmCruise)
-    self.assertIn(
-      CanData(0x757, b"\x02\x3e\x80\x00\x00\x00\x00\x00", 0),
-      tx_log,
+    ok_nrc = disable_ecu(
+      lambda wait_for_one=False: [nrc_rx.pop(0)] if nrc_rx else [],
+      nrc_send,
+      bus=0,
+      addr=0x757,
+      rx_offset=VOLKSWAGEN_RX_OFFSET,
+      timeout=0.02,
+      retry=2,
     )
+    self.assertFalse(ok_nrc)
 
-    tx_log.clear()
-    CarInterface.deinit(CP, can_recv, can_send)
-    self.assertTrue(any(m.address == 0x757 and m.dat.startswith(b"\x03\x28\x80\x01") for m in tx_log))
+    # ResponsePending (0x7F 0x28 0x78) followed by explicit positive response (0x68 0x83) MUST succeed
+    pos_rx: list[list[CanData]] = []
 
-  def test_car_interface_init_moving_refuses_zero_uds_tx_and_downgrades_to_tier3(self):
-    CP = self._make_tier2_cp()
+    def pos_send(msgs):
+      for m in msgs:
+        if m.address == 0x757 and m.dat.startswith(b"\x02\x10\x03"):
+          pos_rx.append([CanData(0x7C1, b"\x06\x50\x03\x00\x32\x01\xf4\x00", 0)])
+        elif m.address == 0x757 and m.dat.startswith(b"\x03\x28\x83\x01"):
+          pos_rx.append([CanData(0x7C1, b"\x03\x7f\x28\x78\x00\x00\x00\x00", 0)])
+          pos_rx.append([CanData(0x7C1, b"\x02\x68\x83\x00\x00\x00\x00\x00", 0)])
+
+    ok_pos = disable_ecu(
+      lambda wait_for_one=False: [pos_rx.pop(0)] if pos_rx else [],
+      pos_send,
+      bus=0,
+      addr=0x757,
+      rx_offset=VOLKSWAGEN_RX_OFFSET,
+      timeout=0.02,
+      retry=2,
+    )
+    self.assertTrue(ok_pos)
+
+  def test_pre_knockout_live_0x122_safe_tier3_and_post_knockout_tier2_upgrade(self):
+    # Defect #1 / B1: PARAMS_ROOT seeded AudiQ3HarnessMode=3 +OptIn=1 with live 0x122 MUST stay Tier 3 (zero relay fault)
     packer = CANPacker("vw_mqb")
-    moving_esp = packer.make_can_msg("ESP_19", 0, {"ESP_VL_Radgeschw_02": 5.0})
-    tx_log: list[CanData] = []
+    with tempfile.TemporaryDirectory() as tmp_params:
+      d_dir = Path(tmp_params) / "d"
+      d_dir.mkdir(parents=True, exist_ok=True)
+      (d_dir / "AudiQ3HarnessMode").write_text("3", encoding="utf-8")
+      (d_dir / "AudiQ3UdsRadarDisableOptIn").write_text("1", encoding="utf-8")
 
-    ok = CarInterface.init(CP, lambda wait_for_one=False: [[moving_esp]], lambda msgs: tx_log.extend(msgs))
-    self.assertFalse(ok)
-    self.assertEqual(tx_log, [])
-    self.assertFalse(CP.openpilotLongitudinalControl)
-    self.assertTrue(CP.pcmCruise)
-    self.assertTrue(CP.alphaLongitudinalAvailable)
-    self.assertTrue(bool(CP.flags & VolkswagenFlags.SMART_GRA_FALLBACK))
-    self.assertEqual(CP.safetyConfigs[-1].safetyParam & VolkswagenSafetyFlags.LONG_CONTROL.value, 0)
-    self.assertEqual(CP.safetyConfigs[-1].safetyParam & VolkswagenSafetyFlags.AEB_SPOOF.value, 0)
+      fp_live = gen_empty_fingerprint()
+      fp_live[0] = {a: 8 for a in (0x086, 0x09F, 0x0AD, 0x0B2, 0x0FD, 0x106, 0x120, 0x121, 0x122, 0x12B, 0x3BE)}
+      fp_live[2] = {0x126: 8, 0x397: 8}
 
-  def test_car_interface_init_persistent_0x122_downgrades_to_tier3(self):
-    CP = self._make_tier2_cp()
+      with patch.dict(os.environ, {"PARAMS_ROOT": tmp_params}):
+        cp_pre = CarInterface.get_params(CAR.AUDI_Q3_MK2, fp_live, [], alpha_long=True, is_release=False, docs=False)
+        self.assertFalse(cp_pre.openpilotLongitudinalControl)
+        self.assertTrue(cp_pre.pcmCruise)
+        self.assertEqual(cp_pre.networkLocation, structs.CarParams.NetworkLocation.fwdCamera)
+        self.assertTrue(bool(cp_pre.flags & VolkswagenFlags.SMART_GRA_FALLBACK))
+        self.assertEqual(cp_pre.safetyConfigs[-1].safetyParam & VolkswagenSafetyFlags.LONG_CONTROL.value, 0)
+        self.assertEqual(cp_pre.safetyConfigs[-1].safetyParam & VolkswagenSafetyFlags.AEB_SPOOF.value, 0)
+
+        safety = _init_libsafety(cp_pre)
+        safety.safety_tick()
+        safety.safety_tick()
+        a06, d06, b06 = packer.make_can_msg("ACC_06", 0, {"ACC_Sollbeschleunigung_02": 3.01})
+        safety.safety_rx_hook(libsafety_py.make_CANPacket(a06, b06, d06))
+        self.assertFalse(safety.get_relay_malfunction())
+
+        # Parked CarInterface.init upgrades cp_pre to Tier 2 and clears SMART_GRA_FALLBACK (Defect #5)
+        rx_q = [[CanData(*packer.make_can_msg("ESP_19", 0, {}))]]
+        tx_log: list[CanData] = []
+
+        def send_cb(msgs):
+          for m in msgs:
+            tx_log.append(m)
+            if m.address == 0x757 and m.dat.startswith(b"\x02\x10\x03"):
+              rx_q.append([CanData(0x7C1, b"\x06\x50\x03\x00\x32\x01\xf4\x00", 0)])
+
+        self.assertTrue(CarInterface.init(cp_pre, lambda wait_for_one=False: [rx_q.pop(0)] if rx_q else [], send_cb))
+        self.assertTrue(cp_pre.openpilotLongitudinalControl)
+        self.assertFalse(cp_pre.pcmCruise)
+        self.assertTrue(bool(cp_pre.flags & VolkswagenFlags.UDS_RADAR_DISABLE))
+        self.assertTrue(bool(cp_pre.flags & VolkswagenFlags.RADARLESS))
+        self.assertFalse(bool(cp_pre.flags & VolkswagenFlags.SMART_GRA_FALLBACK))
+        self.assertTrue(bool(cp_pre.safetyConfigs[-1].safetyParam & VolkswagenSafetyFlags.LONG_CONTROL))
+        self.assertTrue(bool(cp_pre.safetyConfigs[-1].safetyParam & VolkswagenSafetyFlags.AEB_SPOOF))
+        self.assertIn(CanData(0x757, b"\x02\x3e\x80\x00\x00\x00\x00\x00", 0), tx_log)
+
+        tx_log.clear()
+        CarInterface.deinit(cp_pre, lambda wait_for_one=False: [rx_q.pop(0)] if rx_q else [], send_cb)
+        self.assertTrue(any(m.address == 0x757 and m.dat.startswith(b"\x03\x28\x80\x01") for m in tx_log))
+
+    # Defect #2: Mode=0 + OptIn=1 with 0x122 absent on BOTH normal T1 (pt=0, cam=2) and swapped T5 (pt=2, cam=0)
+    for swapped in (False, True):
+      with tempfile.TemporaryDirectory() as tmp_params:
+        d_dir = Path(tmp_params) / "d"
+        d_dir.mkdir(parents=True, exist_ok=True)
+        (d_dir / "AudiQ3HarnessMode").write_text("0", encoding="utf-8")
+        (d_dir / "AudiQ3UdsRadarDisableOptIn").write_text("1", encoding="utf-8")
+
+        fp_silenced = gen_empty_fingerprint()
+        pt_idx = 2 if swapped else 0
+        cam_idx = 0 if swapped else 2
+        fp_silenced[pt_idx] = {a: 8 for a in (0x086, 0x09F, 0x0AD, 0x0B2, 0x0FD, 0x106, 0x120, 0x121, 0x12B, 0x3BE)}
+        fp_silenced[cam_idx] = {0x126: 8, 0x397: 8}
+
+        with patch.dict(os.environ, {"PARAMS_ROOT": tmp_params}):
+          cp_sil = CarInterface.get_params(CAR.AUDI_Q3_MK2, fp_silenced, [], alpha_long=True, is_release=False, docs=False)
+          self.assertEqual(cp_sil.networkLocation, structs.CarParams.NetworkLocation.fwdCamera)
+          self.assertTrue(cp_sil.openpilotLongitudinalControl)
+          self.assertTrue(bool(cp_sil.flags & VolkswagenFlags.UDS_RADAR_DISABLE))
+          self.assertEqual(bool(cp_sil.flags & VolkswagenFlags.BUS_SWAP), swapped)
+
+          # Verify LDW_02 camera passthrough remains active in CarState
+          ci_sil = CarInterface(cp_sil)
+          plant_sil = MQBCanPlant(pt_bus=pt_idx, cam_bus=cam_idx, radar_bus=None)
+          rx_sil = plant_sil.step_frames(v_kph=40.0, tsk_status=3)
+          ci_sil.update([(10_000_000, rx_sil)])
+          self.assertGreater(len(ci_sil.CS.ldw_stock_values), 0)
+
+          deinit_tx: list[CanData] = []
+          CarInterface.deinit(cp_sil, lambda wait_for_one=False: [], lambda msgs: deinit_tx.extend(msgs))
+          self.assertGreater(len(deinit_tx), 0)
+          self.assertTrue(all(m.src == pt_idx and m.address == 0x757 for m in deinit_tx))
+
+        # Explicit AUDI_Q3_UDS_SILENCED=0 override disables silenced Tier 2 assumption
+        with patch.dict(os.environ, {"PARAMS_ROOT": tmp_params, "AUDI_Q3_UDS_SILENCED": "0"}):
+          cp_unsil = CarInterface.get_params(CAR.AUDI_Q3_MK2, fp_silenced, [], alpha_long=True, is_release=False, docs=False)
+          self.assertFalse(bool(cp_unsil.flags & VolkswagenFlags.UDS_RADAR_DISABLE))
+
+  def test_car_interface_init_moving_and_split_packet_refuses_zero_uds_tx(self):
+    packer = CANPacker("vw_mqb")
+    cam_only_pkt = [CanData(*packer.make_can_msg("HCA_01", 2, {"HCA_01_Status_HCA": 3}))]
+    moving_sources = [
+      [CanData(*packer.make_can_msg("ESP_19", 0, {"ESP_VL_Radgeschw_02": 5.0}))],
+      [CanData(*packer.make_can_msg("ESP_21", 0, {"ESP_v_Signal": 6.0}))],
+      [CanData(*packer.make_can_msg("Motor_20", 0, {"MO_Fahrpedalrohwert_01": 15.0}))],
+      [CanData(*packer.make_can_msg("Kombi_01", 0, {"KBI_angez_Geschw": 8.0}))],
+    ]
+    for moving_pkt in moving_sources:
+      with patch.dict(os.environ, {"AUDI_Q3_HARNESS_MODE": "3"}):
+        CP = self._make_tier2_pre_knockout_cp()
+        # Defect #5: packet 1 only has Bus 2 camera frame, packet 2 has moving/gas Bus 0 frame
+        rx_batches = [cam_only_pkt, moving_pkt]
+        tx_log: list[CanData] = []
+        ok = CarInterface.init(
+          CP,
+          lambda wait_for_one=False: [rx_batches.pop(0)] if rx_batches else [],
+          lambda msgs: tx_log.extend(msgs),
+        )
+        self.assertFalse(ok)
+        self.assertEqual(tx_log, [])
+        self.assertFalse(CP.openpilotLongitudinalControl)
+        self.assertTrue(CP.pcmCruise)
+        self.assertTrue(bool(CP.flags & VolkswagenFlags.SMART_GRA_FALLBACK))
+        self.assertFalse(bool(CP.flags & VolkswagenFlags.UDS_RADAR_DISABLE))
+        self.assertEqual(CP.safetyConfigs[-1].safetyParam & VolkswagenSafetyFlags.LONG_CONTROL.value, 0)
+        self.assertEqual(CP.safetyConfigs[-1].safetyParam & VolkswagenSafetyFlags.AEB_SPOOF.value, 0)
+
+  def test_car_interface_init_nrc_and_persistent_0x122_keep_tier3_untouched(self):
     packer = CANPacker("vw_mqb")
     parked_esp = CanData(*packer.make_can_msg("ESP_19", 0, {}))
     live_acc_06 = CanData(*packer.make_can_msg("ACC_06", 0, {"ACC_Sollbeschleunigung_02": 3.01}))
-    uds_disabled = False
-    rx_queue: list[list[CanData]] = [[parked_esp]]
 
-    def can_send(msgs):
-      nonlocal uds_disabled
-      for m in msgs:
-        if m.address == 0x757 and m.dat.startswith(b"\x02\x10\x03"):
-          rx_queue.append([CanData(0x7C1, b"\x06\x50\x03\x00\x32\x01\xf4\x00", 0)])
-        elif m.address == 0x757 and m.dat.startswith(b"\x03\x28\x83\x01"):
-          uds_disabled = True
+    with patch.dict(os.environ, {"AUDI_Q3_HARNESS_MODE": "3"}):
+      # Case A: UDS NRC 0x7F 0x28 0x22 -> init returns False and CP remains safe Tier 3
+      cp_nrc = self._make_tier2_pre_knockout_cp()
+      nrc_q: list[list[CanData]] = [[parked_esp]]
 
-    def can_recv(wait_for_one=False):
-      if rx_queue:
-        return [rx_queue.pop(0)]
-      if uds_disabled and wait_for_one:
-        # Simulate radar ignoring 0x28 knockout and continuing to broadcast 0x122
-        return [[live_acc_06]]
-      return []
+      def nrc_send(msgs):
+        for m in msgs:
+          if m.address == 0x757 and m.dat.startswith(b"\x02\x10\x03"):
+            nrc_q.append([CanData(0x7C1, b"\x06\x50\x03\x00\x32\x01\xf4\x00", 0)])
+          elif m.address == 0x757 and m.dat.startswith(b"\x03\x28\x83\x01"):
+            nrc_q.append([CanData(0x7C1, b"\x03\x7f\x28\x22\x00\x00\x00\x00", 0)])
 
-    self.assertFalse(CarInterface.init(CP, can_recv, can_send))
-    self.assertFalse(CP.openpilotLongitudinalControl)
-    self.assertTrue(CP.pcmCruise)
-    self.assertTrue(bool(CP.flags & VolkswagenFlags.SMART_GRA_FALLBACK))
+      self.assertFalse(CarInterface.init(cp_nrc, lambda wait_for_one=False: [nrc_q.pop(0)] if nrc_q else [], nrc_send))
+      self.assertFalse(cp_nrc.openpilotLongitudinalControl)
+      self.assertTrue(cp_nrc.pcmCruise)
+      self.assertTrue(bool(cp_nrc.flags & VolkswagenFlags.SMART_GRA_FALLBACK))
+      self.assertFalse(bool(cp_nrc.flags & VolkswagenFlags.UDS_RADAR_DISABLE))
+
+      # Case B: Persistent 0x122 after 0x28 knockout -> CP never retains UDS_RADAR_DISABLE, stays Tier 3
+      CP = self._make_tier2_pre_knockout_cp()
+      uds_disabled = False
+      rx_queue: list[list[CanData]] = [[parked_esp]]
+
+      def can_send(msgs):
+        nonlocal uds_disabled
+        for m in msgs:
+          if m.address == 0x757 and m.dat.startswith(b"\x02\x10\x03"):
+            rx_queue.append([CanData(0x7C1, b"\x06\x50\x03\x00\x32\x01\xf4\x00", 0)])
+          elif m.address == 0x757 and m.dat.startswith(b"\x03\x28\x83\x01"):
+            uds_disabled = True
+
+      def can_recv(wait_for_one=False):
+        if rx_queue:
+          return [rx_queue.pop(0)]
+        if uds_disabled and wait_for_one:
+          return [[live_acc_06]]
+        return []
+
+      self.assertFalse(CarInterface.init(CP, can_recv, can_send))
+      self.assertFalse(CP.openpilotLongitudinalControl)
+      self.assertTrue(CP.pcmCruise)
+      self.assertTrue(bool(CP.flags & VolkswagenFlags.SMART_GRA_FALLBACK))
+      self.assertFalse(bool(CP.flags & VolkswagenFlags.UDS_RADAR_DISABLE))
 
   def test_tier2_active_acc10_acc15_tester_present_and_libsafety(self):
     # Verify PCF_Time_to_collision = 2.55 -> raw 0xFF exact byte vector
@@ -701,6 +898,8 @@ class TestAudiQ3Tier2UdsDisableAndSpoof(unittest.TestCase):
     self.assertEqual(acc10_dat, b"\x9b\x00\x00\x40\x68\x00\x00\xff")
 
     CP = self._make_tier2_cp()
+    self.assertTrue(CP.openpilotLongitudinalControl)
+    self.assertTrue(bool(CP.flags & VolkswagenFlags.UDS_RADAR_DISABLE))
     CI = CarInterface(CP)
     safety = _init_libsafety(CP)
     safety.set_controls_allowed(True)
@@ -802,8 +1001,17 @@ class TestAudiQ3Tier3SmartGraFallback(unittest.TestCase):
         _ = stock_gra
       return gra_events
 
+    # Warm up CANParser (multiple of 6 steps to align with 16.7Hz ACC_02) so CS.canValid is True
+    for _ in range(18):
+      rx_w = plant.step_frames(v_kph=80.0, tsk_status=3, stock_cruise_kph=80.0)
+      for msg in rx_w:
+        self.assertEqual(safety.safety_rx_hook(libsafety_py.make_CANPacket(msg.address, msg.src, msg.dat)), 1)
+      cs_w = CI.update([(now_ns, rx_w)])
+      now_ns += int(DT_CTRL * 1e9)
+    self.assertTrue(cs_w.canValid)
+
     # Coarse -10 km/h (80 -> 55 km/h)
-    ev_down10 = run_steps(15, set_kph=55.0, stock_kph=80.0)
+    ev_down10 = run_steps(18, set_kph=55.0, stock_kph=80.0)
     self.assertGreaterEqual(len(ev_down10), 2)
     for stock_cnt, tx_cnt, hoch, runter, stufe2 in ev_down10:
       self.assertEqual(tx_cnt, (stock_cnt + 1) % 16)
@@ -832,7 +1040,7 @@ class TestAudiQ3Tier3SmartGraFallback(unittest.TestCase):
 
   def test_sng_resume_and_strict_controls_disallowed_gating(self):
     _, CI, safety, plant, gra_parser = self._make_tier3_setup()
-    now_ns = 0
+    now_ns = 10_000_000
 
     # 1. Disengaged (TSK_Status=2 -> controls_allowed=False) OR CC.enabled=False OR brakePressed=True:
     #    data[2] & 0x9U MUST NEVER be transmitted!
@@ -879,6 +1087,118 @@ class TestAudiQ3Tier3SmartGraFallback(unittest.TestCase):
       now_ns += int(DT_CTRL * 1e9)
 
     self.assertGreaterEqual(resume_pulses, 2)
+
+    # 3. Defect #3: Brake tap + release while TSK_Status stays 3, stalk cancel (GRA_Abbrechen=1),
+    #    and driver gas override (gasPressed=True) -> 0 CFFI TX rejections and 0 pulses under gas override!
+    for _ in range(6):
+      rx = plant.step_frames(v_kph=0.0, tsk_status=3, brake_pressed=True, esp_hold=True)
+      for msg in rx:
+        self.assertEqual(safety.safety_rx_hook(libsafety_py.make_CANPacket(msg.address, msg.src, msg.dat)), 1)
+      CI.update([(now_ns, rx)])
+      _, sends = CI.apply(CC.as_reader(), now_ns)
+      for addr, dat, src in sends:
+        self.assertEqual(safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, src, dat)), 1)
+      now_ns += int(DT_CTRL * 1e9)
+
+    for _ in range(10):
+      rx = plant.step_frames(v_kph=0.0, tsk_status=3, brake_pressed=False, esp_hold=True)
+      for msg in rx:
+        self.assertEqual(safety.safety_rx_hook(libsafety_py.make_CANPacket(msg.address, msg.src, msg.dat)), 1)
+      self.assertFalse(safety.get_controls_allowed())
+      CI.update([(now_ns, rx)])
+      _, sends = CI.apply(CC.as_reader(), now_ns)
+      for addr, dat, src in sends:
+        self.assertEqual(safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, src, dat)), 1)
+        if addr == 0x12B:
+          self.assertEqual(dat[2] & 0x09, 0)
+      now_ns += int(DT_CTRL * 1e9)
+
+    # Re-engage TSK 2 -> 3, then test stalk cancel GRA_Abbrechen=1 while TSK_Status=3
+    for st in (2, 2, 3, 3):
+      rx = plant.step_frames(v_kph=60.0, tsk_status=st, stock_cruise_kph=80.0)
+      for msg in rx:
+        self.assertEqual(safety.safety_rx_hook(libsafety_py.make_CANPacket(msg.address, msg.src, msg.dat)), 1)
+      CI.update([(now_ns, rx)])
+      now_ns += int(DT_CTRL * 1e9)
+    self.assertTrue(safety.get_controls_allowed())
+
+    for _ in range(6):
+      rx = plant.step_frames(v_kph=60.0, tsk_status=3, gra_cancel=True, stock_cruise_kph=80.0)
+      for msg in rx:
+        self.assertEqual(safety.safety_rx_hook(libsafety_py.make_CANPacket(msg.address, msg.src, msg.dat)), 1)
+      CI.update([(now_ns, rx)])
+      _, sends = CI.apply(CC.as_reader(), now_ns)
+      for addr, dat, src in sends:
+        self.assertEqual(safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, src, dat)), 1)
+      now_ns += int(DT_CTRL * 1e9)
+
+    # Re-engage TSK 2 -> 4 (driver gas override), verify zero speed-step or resume GRA_ACC_01 frames sent
+    for st in (2, 2, 4, 4):
+      rx = plant.step_frames(v_kph=60.0, tsk_status=st, gas_raw=25.0, stock_cruise_kph=80.0)
+      for msg in rx:
+        self.assertEqual(safety.safety_rx_hook(libsafety_py.make_CANPacket(msg.address, msg.src, msg.dat)), 1)
+      CI.update([(now_ns, rx)])
+      now_ns += int(DT_CTRL * 1e9)
+
+    CC_gas = structs.CarControl(
+      enabled=True,
+      latActive=True,
+      cruiseControl=structs.CarControl.CruiseControl(resume=True),
+      hudControl=structs.CarControl.HUDControl(setSpeed=50.0 * CV.KPH_TO_MS),
+    )
+    for _ in range(15):
+      rx = plant.step_frames(v_kph=60.0, tsk_status=4, gas_raw=25.0, stock_cruise_kph=80.0)
+      for msg in rx:
+        self.assertEqual(safety.safety_rx_hook(libsafety_py.make_CANPacket(msg.address, msg.src, msg.dat)), 1)
+      CI.update([(now_ns, rx)])
+      _, sends = CI.apply(CC_gas.as_reader(), now_ns)
+      self.assertFalse(any(addr == 0x12B for addr, _, _ in sends))
+      now_ns += int(DT_CTRL * 1e9)
+
+  def test_tier3_randomized_600_step_cffi_libsafety_fuzz_zero_rejections(self):
+    _, CI, safety, plant, _ = self._make_tier3_setup()
+    rng = random.Random(20240303)
+    now_ns = 10_000_000
+
+    for step in range(600):
+      safety.set_timer(step * 10_000)
+      tsk = rng.choice((0, 1, 2, 3, 3, 3, 4, 5, 6))
+      brk = rng.random() < 0.22
+      gas = 30.0 if rng.random() < 0.20 else 0.0
+      gra_cancel = rng.random() < 0.12
+      v_kph = rng.choice((0.0, 0.0, 35.0, 75.0))
+      rx = plant.step_frames(
+        v_kph=v_kph,
+        tsk_status=tsk,
+        brake_pressed=brk,
+        gas_raw=gas,
+        gra_cancel=gra_cancel,
+        esp_hold=(v_kph == 0.0),
+        stock_cruise_kph=rng.choice((30.0, 55.0, 85.0)),
+      )
+      for msg in rx:
+        self.assertEqual(safety.safety_rx_hook(libsafety_py.make_CANPacket(msg.address, msg.src, msg.dat)), 1)
+
+      CI.update([(now_ns, rx)])
+      cc = structs.CarControl(
+        enabled=rng.choice((True, True, False)),
+        latActive=rng.choice((True, False)),
+        actuators=structs.CarControl.Actuators(torque=rng.uniform(-1.0, 1.0)),
+        cruiseControl=structs.CarControl.CruiseControl(
+          resume=rng.choice((True, False)),
+          cancel=rng.random() < 0.05,
+        ),
+        hudControl=structs.CarControl.HUDControl(setSpeed=rng.choice((0.0, 12.0, 20.0, 30.0))),
+      )
+      _, sends = CI.apply(cc.as_reader(), now_ns)
+      for addr, dat, src in sends:
+        ok = safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, src, dat))
+        self.assertEqual(
+          ok,
+          1,
+          f"CFFI TX rejection at step={step} addr={hex(addr)} ca={safety.get_controls_allowed()} dat={dat.hex()}",
+        )
+      now_ns += int(DT_CTRL * 1e9)
 
 
 class TestAudiQ3LateralBsmFingerprinting(unittest.TestCase):
@@ -1035,6 +1355,39 @@ class TestAudiQ3LateralBsmFingerprinting(unittest.TestCase):
         ci = get_car(fake_recv, lambda msgs: None, lambda obd: None, alpha_long_allowed=True, is_release=True)
         self.assertEqual(ci.CP.carFingerprint, "AUDI_Q3_MK2")
         self.assertTrue(ci.CP.openpilotLongitudinalControl)
+        self.assertFalse(ci.CP.fuzzyFingerprint)
+
+      # Defect #7: CarSelected (FingerprintSource.fixed) overriding a fuzzy FW match MUST reset exact_match = True
+      cached = structs.CarParams()
+      cached.brand = "volkswagen"
+      cached.carVin = "WA1ZZZF3X00000001"
+      fw_entry = structs.CarParams.CarFw()
+      fw_entry.ecu = structs.CarParams.Ecu.fwdRadar
+      fw_entry.address = 0x757
+      fw_entry.fwVersion = b"\xf1\x872Q0907572AM\xf1\x890512"
+      cached.carFw = [fw_entry]
+
+      with patch.dict(os.environ, {"PARAMS_ROOT": tmp_params}, clear=False):
+        os.environ.pop("SKIP_FW_QUERY", None)
+        calls = 0
+        cand_fw, _, _, _, src_fw, exact_fw = run_fingerprint(
+          fake_recv, lambda msgs: None, lambda obd: None, cached.as_reader()
+        )
+        self.assertEqual(cand_fw, "AUDI_Q3_MK2")
+        self.assertEqual(src_fw, structs.CarParams.FingerprintSource.fixed)
+        self.assertTrue(exact_fw)
+
+        calls = 0
+        ci_fixed = get_car(
+          fake_recv,
+          lambda msgs: None,
+          lambda obd: None,
+          alpha_long_allowed=True,
+          is_release=True,
+          cached_params=cached.as_reader(),
+        )
+        self.assertEqual(ci_fixed.CP.fingerprintSource, structs.CarParams.FingerprintSource.fixed)
+        self.assertFalse(ci_fixed.CP.fuzzyFingerprint)
 
 
 class TestAudiQ3LargeTurnEpsAntiFault(unittest.TestCase):
@@ -1248,6 +1601,103 @@ class TestAudiQ3LargeTurnEpsAntiFault(unittest.TestCase):
     # Genuine permanent faults (DISABLED or post-init FAULT) MUST report perm_fault=True
     self.assertEqual(cs.update_hca_state("DISABLED", in_drive=True), (False, True))
     self.assertEqual(cs.update_hca_state("FAULT", in_drive=True, steering_angle_deg=115.0), (False, True))
+
+  def test_non_finite_float_guards_and_mid_ramp_lat_inactive_ramp_down_libsafety(self):
+    # Item 8: Non-finite (NaN / +-Inf) guards in compute_hca_envelope_scale and CarController.update
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+      self.assertEqual(compute_hca_envelope_scale(bad_val, 0.0, False), (0.0, False))
+      self.assertEqual(compute_hca_envelope_scale(0.0, bad_val, False), (0.0, False))
+
+    fp = gen_empty_fingerprint()
+    fp[0] = {0x086: 8, 0x09F: 8, 0x0AD: 8, 0x0B2: 8, 0x0FD: 8, 0x106: 8, 0x120: 8, 0x121: 8, 0x12B: 8, 0x3BE: 8}
+    fp[2] = {0x122: 8, 0x126: 8, 0x397: 8}
+    CP = CarInterface.get_params(CAR.AUDI_Q3_MK2, fp, [], alpha_long=True, is_release=True, docs=False)
+    CI = CarInterface(CP)
+    safety = _init_libsafety(CP)
+    safety.set_controls_allowed(True)
+    plant = MQBCanPlant(pt_bus=0, cam_bus=2, radar_bus=2)
+    hca_parser = CANParser("vw_mqb", [("HCA_01", float("nan"))], 0)
+    now_ns = 10_000_000
+    step_cnt = 0
+
+    def step_frame(cc_msg, *, angle=10.0, drv_tq=0.0):
+      nonlocal now_ns, step_cnt
+      safety.set_timer(step_cnt * 10_000)
+      step_cnt += 1
+      rx = plant.step_frames(v_kph=50.0, tsk_status=3, steer_angle_deg=angle, driver_torque=drv_tq)
+      for msg in rx:
+        self.assertEqual(safety.safety_rx_hook(libsafety_py.make_CANPacket(msg.address, msg.src, msg.dat)), 1)
+      CI.update([(now_ns, rx)])
+      act_out, sends = CI.apply(cc_msg.as_reader(), now_ns)
+      self.assertTrue(math.isfinite(act_out.torque))
+      self.assertTrue(math.isfinite(act_out.accel))
+      for addr, dat, src in sends:
+        self.assertEqual(safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, src, dat)), 1)
+      now_ns += int(DT_CTRL * 1e9)
+      return sends
+
+    # 1. Ramp up to saturated +300
+    cc_on = structs.CarControl(enabled=True, latActive=True, longActive=True)
+    cc_on.actuators.torque = 1.0
+    cc_on.actuators.accel = 0.5
+    cc_on.actuators.longControlState = LongCtrlState.pid
+    cc_on.hudControl.setSpeed = 20.0
+    for _ in range(160):
+      step_frame(cc_on, angle=15.0)
+    self.assertEqual(CI.CC.apply_torque_last, 300)
+
+    # 2. Inject NaN / Inf in actuators.torque, actuators.accel, and hudControl.setSpeed -> zero crash, zero CFFI fault
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+      cc_bad = structs.CarControl(enabled=True, latActive=True, longActive=True)
+      cc_bad.actuators.torque = non_finite
+      cc_bad.actuators.accel = non_finite
+      cc_bad.actuators.longControlState = LongCtrlState.pid
+      cc_bad.hudControl.setSpeed = non_finite
+      step_frame(cc_bad, angle=15.0)
+
+    # 3. Re-saturate to +300, then drop CC.latActive=False mid-ramp while moving with ALKA:
+    #    must ramp down by STEER_DELTA_DOWN=10 per 50Hz frame with Status_HCA=5 until 0, then Status_HCA=3!
+    for _ in range(30):
+      step_frame(cc_on, angle=15.0)
+    self.assertEqual(CI.CC.apply_torque_last, 300)
+
+    cc_lat_off = structs.CarControl(enabled=True, latActive=False, longActive=True)
+    cc_lat_off.actuators.torque = 1.0
+    cc_lat_off.actuators.accel = 0.0
+    cc_lat_off.actuators.longControlState = LongCtrlState.pid
+
+    prev_tq = 300
+    saw_mid_ramp_5 = False
+    saw_final_3 = False
+    for _ in range(70):
+      sends = step_frame(cc_lat_off, angle=15.0)
+      for msg in sends:
+        addr, _, _ = msg
+        if addr == 0x126:
+          hca_parser.update([(now_ns, [msg])])
+          mag = int(hca_parser.vl["HCA_01"]["HCA_01_LM_Offset"])
+          signed_tq = -mag if int(hca_parser.vl["HCA_01"]["HCA_01_LM_OffSign"]) else mag
+          st_hca = int(hca_parser.vl["HCA_01"]["HCA_01_Status_HCA"])
+          self.assertLessEqual(abs(signed_tq - prev_tq), 10)
+          if signed_tq != 0:
+            self.assertEqual(st_hca, 5)
+            saw_mid_ramp_5 = True
+          else:
+            self.assertEqual(st_hca, 3)
+            saw_final_3 = True
+          prev_tq = signed_tq
+    self.assertTrue(saw_mid_ramp_5)
+    self.assertTrue(saw_final_3)
+    self.assertEqual(prev_tq, 0)
+
+    # 4. Rapid driver sign flips & actuator sign flips -> 0 CFFI libsafety violations
+    for idx in range(120):
+      cc_flip = structs.CarControl(enabled=True, latActive=True, longActive=True)
+      cc_flip.actuators.torque = 1.0 if (idx // 15) % 2 == 0 else -1.0
+      cc_flip.actuators.accel = -0.5
+      cc_flip.actuators.longControlState = LongCtrlState.pid
+      drv = -220.0 if (idx // 10) % 2 == 0 else 220.0
+      step_frame(cc_flip, angle=30.0, drv_tq=drv)
 
 
 if __name__ == "__main__":

@@ -33,7 +33,7 @@ def compute_hca_envelope_scale(
   abs_angle = abs(float(steering_angle_deg))
   abs_rate = abs(float(steering_rate_deg))
 
-  if math.isnan(abs_angle) or math.isnan(abs_rate):
+  if not math.isfinite(abs_angle) or not math.isfinite(abs_rate):
     return 0.0, False
 
   if abs_angle >= HCA_MAX_ABS_ANGLE_STANDBY_DEG or abs_rate >= HCA_MAX_ABS_RATE_STANDBY_DEG_S:
@@ -176,15 +176,43 @@ class CarController(CarControllerBase):
         self.steering_power_last = steering_power
 
       else:
-        if CC.latActive:
-          if not (self.CP.flags & (VolkswagenFlags.PQ | VolkswagenFlags.MLB)):
+        is_mqb = not bool(self.CP.flags & (VolkswagenFlags.PQ | VolkswagenFlags.MLB))
+        safe_driver_torque = float(CS.out.steeringTorque) if math.isfinite(CS.out.steeringTorque) else 0.0
+        angle_finite = math.isfinite(CS.out.steeringAngleDeg)
+        rate_finite = math.isfinite(CS.out.steeringRateDeg)
+
+        has_alka_flag = any(
+          cfg.safetyParam & VolkswagenSafetyFlags.ALWAYS_ON_LATERAL for cfg in self.CP.safetyConfigs
+        )
+        alka_allowed = bool(
+          is_mqb
+          and has_alka_flag
+          and CS.out.cruiseState.available
+          and CS.out.vEgoRaw > 0
+          and CS.out.canValid
+          and not CS.out.steerFaultPermanent
+          and getattr(CS, "panda_alka_allowed", True)
+        )
+        mqb_controls_lat_allowed = bool(
+          CS.out.cruiseState.available
+          and (
+            op_long_allowed
+            or (self.CP.pcmCruise and getattr(CS, "pcm_controls_allowed", False) and CS.out.canValid)
+          )
+        )
+        mqb_lat_allowed = (not is_mqb) or alka_allowed or mqb_controls_lat_allowed
+
+        if CC.latActive and mqb_lat_allowed:
+          if is_mqb:
             env_scale, hca_active_allowed = compute_hca_envelope_scale(
               CS.out.steeringAngleDeg, CS.out.steeringRateDeg, CS.out.steeringPressed
             )
             if not hca_active_allowed:
               self._hca_envelope_standby = True
             elif (
-              abs(CS.out.steeringAngleDeg) <= HCA_HYSTERESIS_REENTRY_ANGLE_DEG
+              angle_finite
+              and rate_finite
+              and abs(CS.out.steeringAngleDeg) <= HCA_HYSTERESIS_REENTRY_ANGLE_DEG
               and abs(CS.out.steeringRateDeg) <= HCA_MAX_ABS_RATE_FULL_DEG_S
             ):
               self._hca_envelope_standby = False
@@ -193,10 +221,31 @@ class CarController(CarControllerBase):
           else:
             effective_scale = 1.0
 
-          new_torque = int(round(actuators.torque * self.CCP.STEER_MAX * effective_scale))
-          apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last, CS.out.steeringTorque, self.CCP)
+          raw_torque = float(actuators.torque) if math.isfinite(actuators.torque) else 0.0
+          raw_torque = float(np.clip(raw_torque, -1.0, 1.0))
+          new_torque = int(round(raw_torque * self.CCP.STEER_MAX * effective_scale))
+          apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last, safe_driver_torque, self.CCP)
         else:
-          self._hca_envelope_standby = False
+          if is_mqb:
+            if (
+              not angle_finite
+              or not rate_finite
+              or abs(CS.out.steeringAngleDeg) >= HCA_MAX_ABS_ANGLE_STANDBY_DEG
+              or abs(CS.out.steeringRateDeg) >= HCA_MAX_ABS_RATE_STANDBY_DEG_S
+            ):
+              self._hca_envelope_standby = True
+            elif (
+              abs(CS.out.steeringAngleDeg) <= HCA_HYSTERESIS_REENTRY_ANGLE_DEG
+              and abs(CS.out.steeringRateDeg) <= HCA_MAX_ABS_RATE_FULL_DEG_S
+            ):
+              self._hca_envelope_standby = False
+          else:
+            self._hca_envelope_standby = False
+
+          if self.apply_torque_last != 0 and alka_allowed:
+            apply_torque = apply_driver_steer_torque_limits(0, self.apply_torque_last, safe_driver_torque, self.CCP)
+          else:
+            apply_torque = 0
 
         # Keep inward stuck-torque mitigation AFTER envelope scaling and driver limits with zero subsequent clipping
         apply_torque = self.hca_mitigation.update(apply_torque, self.apply_torque_last)
@@ -208,9 +257,10 @@ class CarController(CarControllerBase):
         # Pacify VW Emergency Assist driver inactivity detection by changing its view of driver steering input torque
         # to the greatest of actual driver input or 2x openpilot's output (1x openpilot output is not enough to
         # consistently reset inactivity detection on straight level roads). See commaai/openpilot#23274 for background.
+        safe_drv_tq = float(CS.out.steeringTorque) if math.isfinite(CS.out.steeringTorque) else 0.0
         ea_simulated_torque = float(np.clip(apply_torque * 2, -self.CCP.STEER_MAX, self.CCP.STEER_MAX))
-        if abs(CS.out.steeringTorque) > abs(ea_simulated_torque):
-          ea_simulated_torque = CS.out.steeringTorque
+        if abs(safe_drv_tq) > abs(ea_simulated_torque):
+          ea_simulated_torque = safe_drv_tq
         can_sends.append(mqbcan.create_eps_update(self.packer_pt, self.CAN.cam, CS.eps_stock_values, ea_simulated_torque))
 
     # Emergency Assist intervention
@@ -228,7 +278,8 @@ class CarController(CarControllerBase):
     if op_long_allowed:
       if self.frame % self.CCP.ACC_CONTROL_STEP == 0:
         if self.CP.flags & VolkswagenFlags.MEB:
-          accel = float(np.clip(actuators.accel, self.CCP.ACCEL_MIN, self.CCP.ACCEL_MAX))
+          raw_accel = float(actuators.accel) if math.isfinite(actuators.accel) else 0.0
+          accel = float(np.clip(raw_accel, self.CCP.ACCEL_MIN, self.CCP.ACCEL_MAX))
           accel, acc_status, acc_hold_type, braking_to_stop, leaving_standstill = self.meb_long_state.update(CS, CC, accel)
           can_sends.extend(mebcan.create_acc_accel_control(self.packer_pt, self.CAN.pt, self.CCP, CS.acc_type, CC.enabled,
                                                            accel, acc_status, acc_hold_type, braking_to_stop, leaving_standstill,
@@ -249,7 +300,8 @@ class CarController(CarControllerBase):
             )
           else:
             acc_control = self.CCS.acc_control_value(CS.out.cruiseState.available, CS.out.accFaulted, effective_long_active)
-          accel = float(np.clip(actuators.accel, self.CCP.ACCEL_MIN, self.CCP.ACCEL_MAX) if effective_long_active else 0.0)
+          raw_accel = float(actuators.accel) if math.isfinite(actuators.accel) else 0.0
+          accel = float(np.clip(raw_accel, self.CCP.ACCEL_MIN, self.CCP.ACCEL_MAX) if effective_long_active else 0.0)
           can_sends.extend(self.CCS.create_acc_accel_control(self.packer_pt, self.CAN.pt, CS.acc_type, effective_long_active, accel,
                                                              acc_control, stopping, starting, esp_hold))
 
@@ -305,7 +357,7 @@ class CarController(CarControllerBase):
           acc_hud_status = self.CCS.acc_hud_status_value(CS.out.cruiseState.available, CS.out.accFaulted, CC.longActive)
         # FIXME: PQ may need to use the on-the-wire mph/kmh toggle to fix rounding errors
         # FIXME: Detect clusters with vEgoCluster offsets and apply an identical vCruiseCluster offset
-        set_speed = hud_control.setSpeed * CV.MS_TO_KPH
+        set_speed = (hud_control.setSpeed * CV.MS_TO_KPH) if (math.isfinite(hud_control.setSpeed) and hud_control.setSpeed >= 0.0) else 327.36
         can_sends.append(self.CCS.create_acc_hud_control(self.packer_pt, self.CAN.pt, acc_hud_status, set_speed,
                                                          lead_distance, hud_control.leadDistanceBars))
 
@@ -314,7 +366,18 @@ class CarController(CarControllerBase):
     gra_stock = CS.gra_stock_values if isinstance(CS.gra_stock_values, dict) else {"COUNTER": 0}
     gra_counter = int(gra_stock.get("COUNTER", 0))
     gra_send_ready = self.CP.pcmCruise and (gra_counter != self.gra_acc_counter_last)
-    resume_allowed = bool(CC.enabled and CS.out.cruiseState.enabled and not CS.out.brakePressed)
+    is_mqb = not bool(self.CP.flags & (VolkswagenFlags.PQ | VolkswagenFlags.MLB | VolkswagenFlags.MEB))
+    pcm_controls_allowed = bool(getattr(CS, "pcm_controls_allowed", False)) if is_mqb else True
+    resume_allowed = bool(
+      pcm_controls_allowed
+      and CC.enabled
+      and CS.out.cruiseState.enabled
+      and CS.out.cruiseState.available
+      and not CS.out.gasPressed
+      and not CS.out.brakePressed
+      and not CS.out.accFaulted
+      and CS.out.canValid
+    )
 
     if gra_send_ready:
       if self.CCS is mqbcan:
@@ -339,7 +402,13 @@ class CarController(CarControllerBase):
               self.gra_button_cooldown_ticks = 3
             can_sends.append(mqbcan.create_acc_buttons_control(self.packer_pt, gra_bus, gra_stock, resume=True))
 
-        elif resume_allowed and hud_control.setSpeed > 0 and CS.out.cruiseState.speed > 0:
+        elif (
+          resume_allowed
+          and math.isfinite(hud_control.setSpeed)
+          and hud_control.setSpeed > 0
+          and math.isfinite(CS.out.cruiseState.speed)
+          and CS.out.cruiseState.speed > 0
+        ):
           target_kph = max(GRA_MIN_TARGET_KPH, int(round(hud_control.setSpeed * CV.MS_TO_KPH)))
           current_kph = int(round(CS.out.cruiseState.speed * CV.MS_TO_KPH))
           delta_kph = target_kph - current_kph
