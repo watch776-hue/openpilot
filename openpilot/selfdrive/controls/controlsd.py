@@ -12,6 +12,7 @@ from openpilot.common.swaglog import cloudlog
 
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.vehicle_model import VehicleModel
+from openpilot.selfdrive.controls.lib.curve_speed import compute_curve_target_speed
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
@@ -19,14 +20,98 @@ from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, S
 from openpilot.selfdrive.controls.lib.latcontrol_curvature import LatControlCurvature
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
+from openpilot.selfdrive.controls.lib.longitudinal_planner import extract_model_curvatures
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
 State = log.SelfdriveState.OpenpilotState
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
+GearShifter = car.CarState.GearShifter
+EventName = log.OnroadEvent.EventName
 
 ACTUATOR_FIELDS = tuple(car.CarControl.Actuators.schema.fields.keys())
+TIER3_GRA_MIN_SPEED_MS = 30.0 * CV.KPH_TO_MS
+
+ALKA_DISENGAGE_EVENTS = frozenset({
+  EventName.doorOpen,
+  EventName.seatbeltNotLatched,
+  EventName.reverseGear,
+  EventName.wrongGear,
+  EventName.wrongCarMode,
+  EventName.parkBrake,
+  EventName.espDisabled,
+  EventName.canError,
+  EventName.canBusMissing,
+  EventName.controlsMismatch,
+  EventName.relayMalfunction,
+  EventName.cameraMalfunction,
+  EventName.steerUnavailable,
+  EventName.steerTempUnavailable,
+  EventName.driverDistracted3,
+  EventName.driverUnresponsive3,
+  EventName.tooDistracted,
+  EventName.excessiveActuation,
+})
+
+
+def _read_bool_param(params, key: str, default: bool) -> bool:
+  if params is None:
+    return default
+  try:
+    val = params.get(key, return_default=True)
+  except Exception:
+    return default
+  if val is None:
+    return default
+  if isinstance(val, bool):
+    return val
+  if isinstance(val, bytes):
+    val = val.decode(errors="ignore")
+  return str(val).strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def _read_int_param(params, key: str, default: int, lo: int, hi: int) -> int:
+  if params is None:
+    return default
+  try:
+    val = params.get(key, return_default=True)
+  except Exception:
+    return default
+  if val is None:
+    return default
+  if isinstance(val, bytes):
+    val = val.decode(errors="ignore")
+  try:
+    return min(max(int(val), lo), hi)
+  except (TypeError, ValueError):
+    return default
+
+
+def compute_alka_lat_active(CP, CS, always_on_lateral_enabled: bool, onroad_events=()) -> bool:
+  """Always-On Lateral (ALKA / MADS, F12) eligibility check.
+
+  Keeps lateral lane centering active whenever AlwaysOnLateral is enabled and
+  CS.cruiseState.available (MQB TSK_Status in {2,3,4,5}) above minSteerSpeed,
+  surviving manual brake/cancel presses while immediately disengaging on stalk
+  main-off, reverse/park/neutral gear, door open, seatbelt unlatched, or faults.
+  """
+  if not always_on_lateral_enabled or CP.passive:
+    return False
+  if not CS.cruiseState.available:
+    return False
+  if CS.doorOpen or CS.seatbeltUnlatched:
+    return False
+  if CS.gearShifter in (GearShifter.reverse, GearShifter.park, GearShifter.neutral):
+    return False
+  if CS.parkingBrake or CS.espDisabled:
+    return False
+  if CS.steerFaultTemporary or CS.steerFaultPermanent:
+    return False
+  if any(e.name in ALKA_DISENGAGE_EVENTS for e in onroad_events):
+    return False
+  standstill = abs(CS.vEgo) <= max(CP.minSteerSpeed, 0.3) or CS.standstill
+  return bool(not standstill or CP.steerAtStandstill)
 
 
 class Controls:
@@ -46,6 +131,10 @@ class Controls:
     self.steer_limited_by_safety = False
     self.curvature = 0.0
     self.desired_curvature = 0.0
+    self.always_on_lateral_enabled = _read_bool_param(self.params, "AlwaysOnLateral", True)
+    self.v_tsc_enabled = _read_bool_param(self.params, "VisionTurnSpeedControl", True)
+    self.curve_profile = _read_int_param(self.params, "AudiQ3CurveProfile", 0, 0, 2)
+    self.v_target_curve = math.inf
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -73,6 +162,11 @@ class Controls:
   def state_control(self):
     CS = self.sm['carState']
 
+    # Refresh persistent M3 control settings
+    self.always_on_lateral_enabled = _read_bool_param(self.params, "AlwaysOnLateral", True)
+    self.v_tsc_enabled = _read_bool_param(self.params, "VisionTurnSpeedControl", True)
+    self.curve_profile = _read_int_param(self.params, "AudiQ3CurveProfile", 0, 0, 2)
+
     # Update VehicleModel
     lp = self.sm['vehicleParameters']
     x = max(lp.stiffnessFactor, 0.1)
@@ -92,12 +186,21 @@ class Controls:
     long_plan = self.sm['longitudinalPlan']
     model_v2 = self.sm['modelV2']
 
+    # F11: Compute SUV vision curve target speed for Tier 3 GRA_ACC_01 compatibility
+    if self.v_tsc_enabled:
+      curvatures, speeds = extract_model_curvatures(model_v2)
+      self.v_target_curve = compute_curve_target_speed(curvatures, speeds, CS.vEgo, roll=float(lp.roll), profile=self.curve_profile)
+    else:
+      self.v_target_curve = math.inf
+
     CC = car.CarControl.new_message()
     CC.enabled = self.sm['selfdriveState'].enabled
 
-    # Check which actuators can be enabled
+    # Check which actuators can be enabled (F12: AlwaysOnLateral keeps CC.latActive when cruise main available)
     standstill = abs(CS.vEgo) <= max(self.CP.minSteerSpeed, 0.3) or CS.standstill
-    CC.latActive = self.sm['selfdriveState'].active and not CS.steerFaultTemporary and not CS.steerFaultPermanent and \
+    alka_lat_active = compute_alka_lat_active(self.CP, CS, self.always_on_lateral_enabled, self.sm['onroadEvents'])
+    CC.latActive = (self.sm['selfdriveState'].active or alka_lat_active) and \
+                   not CS.steerFaultTemporary and not CS.steerFaultPermanent and \
                    (not standstill or self.CP.steerAtStandstill)
     CC.longActive = CC.enabled and not any(e.overrideLongitudinal for e in self.sm['onroadEvents']) and self.CP.openpilotLongitudinalControl
 
@@ -163,9 +266,12 @@ class Controls:
     CC.cruiseControl.resume = CC.enabled and CS.cruiseState.standstill and not self.sm['longitudinalPlan'].shouldStop
 
     hudControl = CC.hudControl
-    hudControl.setSpeed = float(CS.vCruiseCluster * CV.KPH_TO_MS)
+    set_speed = float(CS.vCruiseCluster * CV.KPH_TO_MS)
+    if self.CP.pcmCruise and self.v_tsc_enabled and math.isfinite(self.v_target_curve) and self.v_target_curve < set_speed:
+      set_speed = max(float(self.v_target_curve), TIER3_GRA_MIN_SPEED_MS)
+    hudControl.setSpeed = set_speed
     hudControl.speedVisible = CC.enabled
-    hudControl.lanesVisible = CC.enabled
+    hudControl.lanesVisible = CC.enabled or CC.latActive
     hudControl.leadVisible = self.sm['longitudinalPlan'].hasLead
     hudControl.leadDistanceBars = self.sm['selfdriveState'].personality.raw + 1
     hudControl.visualAlert = self.sm['selfdriveState'].alertHudVisual
@@ -176,7 +282,7 @@ class Controls:
       hudControl.leftLaneDepart = self.sm['driverAssistance'].leftLaneDeparture
       hudControl.rightLaneDepart = self.sm['driverAssistance'].rightLaneDeparture
 
-    if self.sm['selfdriveState'].active:
+    if self.sm['selfdriveState'].active or CC.latActive:
       CO = self.sm['carOutput']
       if self.CP.steerControlType == car.CarParams.SteerControlType.angle:
         self.steer_limited_by_safety = abs(CC.actuators.steeringAngleDeg - CO.actuatorsOutput.steeringAngleDeg) > \

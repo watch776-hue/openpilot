@@ -17,6 +17,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.gps import get_gps_location_service
 
 from openpilot.selfdrive.car.car_events import CarEvents
+from openpilot.selfdrive.controls.controlsd import compute_alka_lat_active
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.selfdrived.events import Events, ET
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
@@ -101,13 +102,13 @@ class SelfdriveD:
     self.is_metric = self.params.get_bool("IsMetric")
     self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
     self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
+    self.always_on_lateral_enabled = bool(self.params.get("AlwaysOnLateral", return_default=True))
     openpilot_enabled = self.params.get_bool("OpenpilotEnabledToggle")
 
     car_recognized = self.CP.brand != 'mock'
 
-    # cleanup old params
-    if not self.CP.alphaLongitudinalAvailable:
-      self.params.remove("AlphaLongitudinalEnabled")
+    # NOTE: AlphaLongitudinalEnabled is intentionally preserved across release branches and
+    # temporary Tier 3 fallback so Audi Q3 custom-harness users do not lose their setting.
 
     self.CS_prev = car.CarState.new_message()
     self.AM = AlertManager()
@@ -116,6 +117,8 @@ class SelfdriveD:
     self.initialized = False
     self.enabled = False
     self.active = False
+    self.lat_active = False
+    self.prev_should_stop = False
     self.mismatch_counter = 0
     self.cruise_mismatch_counter = 0
     self.last_steering_pressed_frame = 0
@@ -469,6 +472,17 @@ class SelfdriveD:
         self.params.put('LongitudinalPersonality', self.personality)
         self.events.add(EventName.personalityChanged)
 
+    # F10: Tier 3 (Stock ACC) green-light / lead-depart alert when shouldStop clears at standstill
+    cur_should_stop = bool(self.sm['longitudinalPlan'].shouldStop)
+    if (not self.CP.openpilotLongitudinalControl
+        and self.enabled
+        and (CS.standstill or CS.cruiseState.standstill)
+        and self.prev_should_stop
+        and not cur_should_stop
+        and not CS.brakePressed):
+      self.events.add(EventName.resumeRequired)
+    self.prev_should_stop = cur_should_stop
+
   def data_sample(self):
     _car_state = messaging.recv_one(self.car_state_sock)
     CS = _car_state.carState if _car_state else self.CS_prev
@@ -563,6 +577,11 @@ class SelfdriveD:
     self.update_events(CS)
     if not self.CP.passive and self.initialized:
       self.enabled, self.active = self.state_machine.update(self.events)
+      self.lat_active = self.active or compute_alka_lat_active(
+        self.CP, CS, self.always_on_lateral_enabled, self.events.to_msg()
+      )
+    else:
+      self.lat_active = False
     self.update_alerts(CS)
 
     self.publish_selfdriveState(CS)
@@ -574,6 +593,7 @@ class SelfdriveD:
       self.is_metric = self.params.get_bool("IsMetric")
       self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
       self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
+      self.always_on_lateral_enabled = bool(self.params.get("AlwaysOnLateral", return_default=True))
       self.personality = self.params.get("LongitudinalPersonality", return_default=True)
       time.sleep(0.1)
 

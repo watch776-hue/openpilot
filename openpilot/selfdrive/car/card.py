@@ -20,6 +20,7 @@ from opendbc.car.car_helpers import get_car, interfaces
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
+from openpilot.selfdrive.car.audi_q3_topology import AudiQ3TopologyProbe
 
 REPLAY = "REPLAY" in os.environ
 
@@ -90,7 +91,7 @@ class Car:
         if len(can.can) > 0:
           break
 
-      alpha_long_allowed = self.params.get_bool("AlphaLongitudinalEnabled")
+      alpha_long_allowed = bool(self.params.get("AlphaLongitudinalEnabled", return_default=True))
 
       cached_params = None
       cached_params_raw = self.params.get("CarParamsCache")
@@ -98,7 +99,12 @@ class Car:
         with car.CarParams.from_bytes(cached_params_raw) as _cached_params:
           cached_params = _cached_params
 
-      self.CI = get_car(*self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, cached_params)
+      # Optional forced fingerprint (e.g. "AUDI_Q3_MK2") bypassing ECU FW mismatch fallback; "" = automatic
+      car_selected_raw = self.params.get("CarSelected")
+      car_selected = car_selected_raw.strip() if isinstance(car_selected_raw, str) and car_selected_raw.strip() else None
+
+      self.CI = get_car(*self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, cached_params,
+                        car_selected=car_selected)
       self.RI = interfaces[self.CI.CP.carFingerprint].RadarInterface(self.CI.CP)
       self.CP = self.CI.CP
 
@@ -151,6 +157,9 @@ class Car:
 
     self.v_cruise_helper = VCruiseHelper(self.CP)
 
+    # Audi Q3 custom harness: classify the real CAN topology once the relay is open (after CI.init)
+    self.topology_probe = AudiQ3TopologyProbe(self.CP, self.params)
+
     self.is_metric = self.params.get_bool("IsMetric")
     self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
 
@@ -168,6 +177,10 @@ class Car:
 
     # Update radar tracks from CAN
     RD: structs.RadarDataT | None = self.RI.update(can_list)
+
+    # Post-relay custom harness topology probe (relay opens once CI.init ran and ControlsReady is set)
+    if self.initialized_prev and not self.topology_probe.done:
+      self.topology_probe.feed(can_list)
 
     self.sm.update(0)
 

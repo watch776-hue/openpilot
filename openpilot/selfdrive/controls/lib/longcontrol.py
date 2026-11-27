@@ -10,10 +10,13 @@ CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 LongCtrlState = car.CarControl.Actuators.LongControlState
 
 
-def long_control_state_trans(active, long_control_state, should_stop, brake_pressed, cruise_standstill):
+def long_control_state_trans(active, long_control_state, should_stop, brake_pressed, cruise_standstill,
+                             door_open=False, seatbelt_unlatched=False):
   starting_condition = (not should_stop and
                         not cruise_standstill and
-                        not brake_pressed)
+                        not brake_pressed and
+                        not door_open and
+                        not seatbelt_unlatched)
 
   if not active:
     long_control_state = LongCtrlState.off
@@ -51,8 +54,15 @@ class LongControl:
     self.pid.neg_limit = accel_limits[0]
     self.pid.pos_limit = accel_limits[1]
 
-    self.long_control_state = long_control_state_trans(active, self.long_control_state, should_stop,
-                                                       CS.brakePressed, CS.cruiseState.standstill)
+    self.long_control_state = long_control_state_trans(
+      active,
+      self.long_control_state,
+      should_stop,
+      CS.brakePressed,
+      CS.cruiseState.standstill,
+      door_open=bool(getattr(CS, "doorOpen", False)),
+      seatbelt_unlatched=bool(getattr(CS, "seatbeltUnlatched", False)),
+    )
     if self.long_control_state == LongCtrlState.off:
       self.reset()
       output_accel = 0.
