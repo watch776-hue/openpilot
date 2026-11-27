@@ -26,6 +26,8 @@ A_COMFORT = 1.6                 # [m/s^2] comfort deceleration defining v_target
 A_ONSET = 0.5                   # [m/s^2] begin braking once the required deceleration reaches this
 A_NAV_MAX_DECEL = 3.0           # [m/s^2] nav never requests more than this (planner/AEB own harder braking)
 NAV_NO_LIMIT_SPEED = 70.0       # [m/s] reported v_target_nav when no maneuver constrains speed
+MAX_SPEED_MPS = 200.0           # [m/s] upper bound before squaring to prevent OverflowError
+MAX_DIST_M = 1e9                # [m] upper bound on distance_m to prevent float overflow
 MIN_DIST = 1.0                  # [m] singularity guard for kinematic division
 
 DEFAULT_EXIT_SPEED = 13.9       # [m/s] 50 km/h ramp speed
@@ -69,6 +71,22 @@ def _f(x, fallback: float) -> float:
   except (TypeError, ValueError):
     return fallback
   return xf if math.isfinite(xf) else fallback
+
+
+def _read_bool_param(params, key: str, default: bool) -> bool:
+  if params is None:
+    return default
+  try:
+    val = params.get(key, return_default=True)
+  except Exception:
+    return default
+  if val is None:
+    return default
+  if isinstance(val, bool):
+    return val
+  if isinstance(val, bytes):
+    val = val.decode(errors="ignore")
+  return str(val).strip().lower() not in ("0", "false", "no", "off", "")
 
 
 def parse_maneuver(maneuver: Mapping[str, Any] | str | bytes | None) -> dict[str, Any] | None:
@@ -122,7 +140,7 @@ def compute_nav_plan(maneuver: Mapping[str, Any] | None, v_ego: float, left_blin
   m = parse_maneuver(maneuver)
   if m is None:
     return _noop()
-  v_ego = max(_f(v_ego, 0.0), 0.0)
+  v_ego = min(max(_f(v_ego, 0.0), 0.0), MAX_SPEED_MPS)
   m_type = m["maneuver_type"]
   dist = m["distance_m"]
   road = m["road_name"]
@@ -131,11 +149,12 @@ def compute_nav_plan(maneuver: Mapping[str, Any] | None, v_ego: float, left_blin
 
   # ---- Kinematic speed plan ----
   v_man = _maneuver_speed(m)
-  d_eff = max(dist, MIN_DIST)
+  d_eff = min(max(dist, MIN_DIST), MAX_DIST_M)
   if v_man is None:
     v_target = NAV_NO_LIMIT_SPEED
     a_target = 0.0
   else:
+    v_man = min(max(_f(v_man, 0.0), 0.0), MAX_SPEED_MPS)
     v_target = min(math.sqrt(v_man ** 2 + 2.0 * A_COMFORT * d_eff), NAV_NO_LIMIT_SPEED)
     a_target = 0.0
     if v_ego > v_man:
@@ -208,7 +227,7 @@ class TurnByTurnController:
   PARAM_REFRESH_S = 1.0
 
   def __init__(self, dt: float = 0.05, params=None):
-    self.dt = float(dt)
+    self.dt = max(_f(dt, 0.05), 0.0)
     self._params = params
     if self._params is None:
       try:
@@ -226,11 +245,7 @@ class TurnByTurnController:
   def _refresh_params(self) -> None:
     if self._params is None:
       return
-    try:
-      val = self._params.get("TurnByTurnEnabled", return_default=True)
-      self._enabled_param = True if val is None else bool(val)
-    except Exception:
-      self._enabled_param = True
+    self._enabled_param = _read_bool_param(self._params, "TurnByTurnEnabled", True)
     try:
       self._maneuver_param = self._params.get("NavManeuverJson", return_default=True)
     except Exception:
@@ -239,7 +254,7 @@ class TurnByTurnController:
   def update(self, v_ego: float, left_blindspot: bool = False, right_blindspot: bool = False,
              steering_pressed: bool = False, maneuver: Any = _FROM_PARAMS, enabled: bool | None = None,
              dt: float | None = None) -> NavPlanResult:
-    step_dt = self.dt if dt is None else float(dt)
+    step_dt = max(_f(self.dt if dt is None else dt, self.dt), 0.0)
     if enabled is None or maneuver is _FROM_PARAMS:
       self._refresh_params()
 
@@ -258,5 +273,5 @@ class TurnByTurnController:
       self._travelled = 0.0
     m = dict(m, distance_m=m["distance_m"] - self._travelled)
     self.last_result = compute_nav_plan(m, v_ego, left_blindspot, right_blindspot, steering_pressed)
-    self._travelled += max(_f(v_ego, 0.0), 0.0) * step_dt
+    self._travelled += min(max(_f(v_ego, 0.0), 0.0), MAX_SPEED_MPS) * step_dt
     return self.last_result

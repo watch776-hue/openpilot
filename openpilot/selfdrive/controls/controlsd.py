@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import math
+import threading
 from numbers import Number
 
 from openpilot.cereal import log
@@ -108,7 +109,14 @@ def compute_alka_lat_active(CP, CS, always_on_lateral_enabled: bool, onroad_even
     return False
   if CS.steerFaultTemporary or CS.steerFaultPermanent:
     return False
-  if any(e.name in ALKA_DISENGAGE_EVENTS for e in onroad_events):
+  if any(
+    getattr(e.name, "raw", e.name) in ALKA_DISENGAGE_EVENTS
+    or getattr(e.name, "raw", e.name) == EventName.selfdriveInitializing
+    or e.name == EventName.selfdriveInitializing
+    or getattr(e, "immediateDisable", False)
+    or getattr(e, "softDisable", False)
+    for e in onroad_events
+  ):
     return False
   standstill = abs(CS.vEgo) <= max(CP.minSteerSpeed, 0.3) or CS.standstill
   return bool(not standstill or CP.steerAtStandstill)
@@ -131,9 +139,8 @@ class Controls:
     self.steer_limited_by_safety = False
     self.curvature = 0.0
     self.desired_curvature = 0.0
-    self.always_on_lateral_enabled = _read_bool_param(self.params, "AlwaysOnLateral", True)
-    self.v_tsc_enabled = _read_bool_param(self.params, "VisionTurnSpeedControl", True)
-    self.curve_profile = _read_int_param(self.params, "AudiQ3CurveProfile", 0, 0, 2)
+    self._params_thread_running = False
+    self._refresh_params()
     self.v_target_curve = math.inf
 
     self.pose_calibrator = PoseCalibrator()
@@ -151,6 +158,11 @@ class Controls:
     elif self.CP.lateralTuning.which() == 'torque':
       self.LaC = LatControlTorque(self.CP, self.CI, DT_CTRL)
 
+  def _refresh_params(self) -> None:
+    self.always_on_lateral_enabled = _read_bool_param(self.params, "AlwaysOnLateral", True)
+    self.v_tsc_enabled = _read_bool_param(self.params, "VisionTurnSpeedControl", True)
+    self.curve_profile = _read_int_param(self.params, "AudiQ3CurveProfile", 0, 0, 2)
+
   def update(self):
     self.sm.update(15)
     if self.sm.updated["extrinsicsCalibration"]:
@@ -162,10 +174,9 @@ class Controls:
   def state_control(self):
     CS = self.sm['carState']
 
-    # Refresh persistent M3 control settings
-    self.always_on_lateral_enabled = _read_bool_param(self.params, "AlwaysOnLateral", True)
-    self.v_tsc_enabled = _read_bool_param(self.params, "VisionTurnSpeedControl", True)
-    self.curve_profile = _read_int_param(self.params, "AudiQ3CurveProfile", 0, 0, 2)
+    # Refresh persistent M3 control settings directly when not driven by run()'s background params_thread
+    if not getattr(self, "_params_thread_running", False):
+      self._refresh_params()
 
     # Update VehicleModel
     lp = self.sm['vehicleParameters']
@@ -268,7 +279,7 @@ class Controls:
     hudControl = CC.hudControl
     set_speed = float(CS.vCruiseCluster * CV.KPH_TO_MS)
     if self.CP.pcmCruise and self.v_tsc_enabled and math.isfinite(self.v_target_curve) and self.v_target_curve < set_speed:
-      set_speed = max(float(self.v_target_curve), TIER3_GRA_MIN_SPEED_MS)
+      set_speed = min(set_speed, max(float(self.v_target_curve), TIER3_GRA_MIN_SPEED_MS))
     hudControl.setSpeed = set_speed
     hudControl.speedVisible = CC.enabled
     hudControl.lanesVisible = CC.enabled or CC.latActive
@@ -330,13 +341,27 @@ class Controls:
     cc_send.carControl = CC
     self.pm.send('carControl', cc_send)
 
+  def params_thread(self, evt: threading.Event) -> None:
+    while not evt.is_set():
+      self._refresh_params()
+      evt.wait(0.1)
+
   def run(self):
     rk = Ratekeeper(100, print_delay_threshold=None)
-    while True:
-      self.update()
-      CC, lac_log = self.state_control()
-      self.publish(CC, lac_log)
-      rk.monitor_time()
+    e = threading.Event()
+    t = threading.Thread(target=self.params_thread, args=(e,), daemon=True)
+    self._params_thread_running = True
+    try:
+      t.start()
+      while True:
+        self.update()
+        CC, lac_log = self.state_control()
+        self.publish(CC, lac_log)
+        rk.monitor_time()
+    finally:
+      self._params_thread_running = False
+      e.set()
+      t.join(timeout=1.0)
 
 
 def main():

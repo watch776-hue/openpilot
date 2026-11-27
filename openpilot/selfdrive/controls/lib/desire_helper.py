@@ -38,6 +38,8 @@ class DesireHelper:
     self.turn_by_turn = TurnByTurnController(dt=DT_MDL, params=self.params)
     self.last_overtake_plan: OvertakePlanResult | None = None
     self.last_nav_plan: NavPlanResult | None = None
+    self._auto_overtake_active: bool = False
+    self._auto_overtake_completed_for_window: bool = False
 
   @staticmethod
   def get_lane_change_direction(CS):
@@ -80,10 +82,32 @@ class DesireHelper:
     )
     self.last_nav_plan = nav_res
 
-    if not lateral_active or self.lane_change_timer > LANE_CHANGE_TIME_MAX:
+    if overtake_res.state != "executing":
+      self._auto_overtake_completed_for_window = False
+
+    # Immediately cancel an active auto-overtake if controller exits executing or driver intervenes
+    if self._auto_overtake_active and (
+      not lateral_active
+      or overtake_res.state != "executing"
+      or carstate.brakePressed
+      or carstate.steeringPressed
+      or one_blinker
+    ):
       self.lane_change_state = LaneChangeState.off
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_timer = 0.0
+      self.desire = log.Desire.none
+      self._auto_overtake_active = False
+      self.prev_one_blinker = one_blinker and lateral_active
+      return
+
+    if not lateral_active or self.lane_change_timer > LANE_CHANGE_TIME_MAX:
+      if self._auto_overtake_active and self.lane_change_timer > LANE_CHANGE_TIME_MAX and overtake_res.state == "executing":
+        self._auto_overtake_completed_for_window = True
+      self.lane_change_state = LaneChangeState.off
+      self.lane_change_direction = LaneChangeDirection.none
+      self.lane_change_timer = 0.0
+      self._auto_overtake_active = False
     else:
       if self.lane_change_state == LaneChangeState.off and one_blinker and not self.prev_one_blinker and not below_lane_change_speed:
         self.lane_change_state = LaneChangeState.preLaneChange
@@ -126,6 +150,7 @@ class DesireHelper:
           self.lane_change_state = LaneChangeState.preLaneChange if one_blinker else LaneChangeState.off
           self.lane_change_direction = self.get_lane_change_direction(carstate) if one_blinker else LaneChangeDirection.none
           self.lane_change_timer = 0.0
+          self._auto_overtake_active = False
         elif lane_change_prob < 0.02 and self.lane_change_timer >= LANE_CHANGE_START_TIME:
           self.lane_change_timer = 0.0
           if one_blinker:
@@ -134,6 +159,9 @@ class DesireHelper:
           else:
             self.lane_change_state = LaneChangeState.off
             self.lane_change_direction = LaneChangeDirection.none
+            if self._auto_overtake_active:
+              self._auto_overtake_active = False
+              self._auto_overtake_completed_for_window = True
 
     self.prev_one_blinker = one_blinker and lateral_active
 
@@ -143,13 +171,23 @@ class DesireHelper:
         self.desire = log.Desire.laneChangeLeft
       elif self.lane_change_direction == LaneChangeDirection.right:
         self.desire = log.Desire.laneChangeRight
-    elif lateral_active and overtake_res.state == "executing" and overtake_res.desire != "none":
+    elif (lateral_active
+          and not one_blinker
+          and not carstate.brakePressed
+          and not carstate.steeringPressed
+          and not self._auto_overtake_completed_for_window
+          and overtake_res.state == "executing"
+          and overtake_res.desire != "none"):
       self.desire = _DESIRE_STR_TO_ENUM.get(overtake_res.desire, log.Desire.none)
       if self.desire == log.Desire.laneChangeLeft:
         self.lane_change_state = LaneChangeState.laneChangeStarting
         self.lane_change_direction = LaneChangeDirection.left
+        self.lane_change_timer = 0.0
+        self._auto_overtake_active = True
       elif self.desire == log.Desire.laneChangeRight:
         self.lane_change_state = LaneChangeState.laneChangeStarting
         self.lane_change_direction = LaneChangeDirection.right
+        self.lane_change_timer = 0.0
+        self._auto_overtake_active = True
     elif lateral_active and not one_blinker and nav_res.desire != "none":
       self.desire = _DESIRE_STR_TO_ENUM.get(nav_res.desire, log.Desire.none)

@@ -21,6 +21,7 @@ from dataclasses import dataclass
 
 ACCEL_MIN = -3.5
 ACCEL_MAX = 2.0
+MAX_SPEED_MPS = 200.0        # [m/s] upper bound before squaring to prevent OverflowError
 
 # ---- Cut-in corridor (adjacent lane relative to ego centreline) ----
 CUT_IN_Y_MIN = 1.1           # |y_rel| below this the target is already in our path (handled by lead MPC)
@@ -78,7 +79,9 @@ def _f(x, fallback: float = 0.0) -> float:
   return xf if math.isfinite(xf) else fallback
 
 
-def get_preview_profile(preview_profile: int) -> PreviewProfile:
+def get_preview_profile(preview_profile: int | PreviewProfile) -> PreviewProfile:
+  if isinstance(preview_profile, PreviewProfile):
+    return preview_profile
   try:
     idx = int(preview_profile)
   except (TypeError, ValueError):
@@ -88,15 +91,16 @@ def get_preview_profile(preview_profile: int) -> PreviewProfile:
 
 def evaluate_cut_in_target(v_ego: float, target: Mapping[str, float], profile: PreviewProfile) -> tuple[float, float] | None:
   """Returns (gap-opening deceleration magnitude, lateral time-to-entry) or None when the target is not cutting in."""
+  v_ego = min(max(_f(v_ego, 0.0), 0.0), MAX_SPEED_MPS)
   d_rel = _f(target.get("d_rel"), -1.0)
   y_rel = _f(target.get("y_rel"), 0.0)
-  v_rel = _f(target.get("v_rel"), 0.0)        # target speed - ego speed (negative = we are closing in)
+  v_rel = min(max(_f(target.get("v_rel"), 0.0), -MAX_SPEED_MPS), MAX_SPEED_MPS)  # target - ego speed
   v_y_rel = _f(target.get("v_y_rel"), 0.0)
   abs_y = abs(y_rel)
 
   if not (CUT_IN_Y_MIN <= abs_y <= CUT_IN_Y_MAX and CUT_IN_D_MIN < d_rel <= CUT_IN_D_MAX):
     return None
-  v_lat_closing = -math.copysign(1.0, y_rel) * v_y_rel
+  v_lat_closing = min(-math.copysign(1.0, y_rel) * v_y_rel, MAX_SPEED_MPS)
   closing = v_lat_closing >= CUT_IN_V_LAT_MIN or (abs_y <= ENCROACH_Y and v_lat_closing >= ENCROACH_V_LAT_MIN)
   if not closing:
     return None
@@ -120,6 +124,7 @@ def compute_early_stop_accel(v_ego: float, stop_distance_m: float | None, profil
   """Early linear stopping acceleration, or None when no stop point is inside the preview horizon."""
   if stop_distance_m is None:
     return None
+  v_ego = min(max(_f(v_ego, 0.0), 0.0), MAX_SPEED_MPS)
   d_stop = _f(stop_distance_m, math.inf)
   if not math.isfinite(d_stop) or d_stop < 0.0 or d_stop > profile.horizon_m or v_ego <= EARLY_STOP_MIN_SPEED:
     return None
@@ -131,8 +136,8 @@ def compute_early_stop_accel(v_ego: float, stop_distance_m: float | None, profil
 
 
 def compute_proactive_accel(v_ego: float, a_desired: float, adjacent_targets: Sequence[Mapping[str, float]] = (),
-                            stop_distance_m: float | None = None, preview_profile: int = 0) -> ProactiveAccelResult:
-  v_ego = max(_f(v_ego), 0.0)
+                            stop_distance_m: float | None = None, preview_profile: int | PreviewProfile = 0) -> ProactiveAccelResult:
+  v_ego = min(max(_f(v_ego), 0.0), MAX_SPEED_MPS)
   a_desired = min(max(_f(a_desired), ACCEL_MIN), ACCEL_MAX)
   profile = get_preview_profile(preview_profile)
 
@@ -206,7 +211,7 @@ class ProactiveLongitudinalController:
   PARAM_REFRESH_S = 1.0
 
   def __init__(self, dt: float = 0.05, params=None):
-    self.dt = float(dt)
+    self.dt = max(_f(dt, 0.05), 0.0)
     self._params = params
     if self._params is None:
       try:
@@ -230,12 +235,12 @@ class ProactiveLongitudinalController:
   def update(self, v_ego: float, a_desired: float, adjacent_targets: Sequence[Mapping[str, float]] = (),
              stop_distance_m: float | None = None, preview_profile: int | None = None,
              dt: float | None = None) -> ProactiveAccelResult:
-    step_dt = self.dt if dt is None else float(dt)
+    step_dt = max(_f(self.dt if dt is None else dt, self.dt), 0.0)
     if preview_profile is None:
       self._profile = _read_preview_profile_param(self._params)
-      profile = self._profile
+      profile = get_preview_profile(self._profile)
     else:
-      profile = int(preview_profile)
+      profile = get_preview_profile(preview_profile)
 
     res = compute_proactive_accel(v_ego, a_desired, adjacent_targets, stop_distance_m, profile)
     if res.cut_in_detected:

@@ -372,14 +372,24 @@ class LongitudinalPlanner:
     )
     output_a_target = min(output_a_target, self.proactive_result.a_target, self.proactive_result.a_max_clamp)
 
-    # Apply F19 overtake passing boost only when actively executing a lane change and clear of proactive/stop constraints
+    # Apply F19 overtake passing boost only when actively executing a lane change and clear of braking/proactive/stop constraints
     lane_changing = model.meta.laneChangeState in (
       log.LaneChangeState.laneChangeStarting,
       log.LaneChangeState.laneChangeFinishing,
     )
+    mpc_source_raw = getattr(self.mpc.source, "raw", self.mpc.source)
+    lead_constrained = mpc_source_raw in (
+      LongitudinalPlanSource.lead0,
+      LongitudinalPlanSource.lead1,
+      LongitudinalPlanSource.lead2,
+    )
     if (lane_changing
         and self.overtake_plan.state == "executing"
         and self.overtake_plan.overtake_accel_boost > 0.0
+        and output_a_target >= 0.0
+        and self.nav_plan.a_target_nav >= 0.0
+        and (not self.v_tsc_enabled or self.v_target_curve >= v_ego)
+        and not lead_constrained
         and not self.proactive_result.cut_in_detected
         and not self.proactive_result.early_stop_active
         and not self.output_should_stop):

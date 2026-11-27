@@ -5,6 +5,9 @@ import json
 import math
 import tempfile
 import unittest
+from types import SimpleNamespace
+
+import numpy as np
 
 from opendbc.car.structs import car
 from opendbc.car.volkswagen.interface import CarInterface as VWCarInterface
@@ -14,8 +17,9 @@ from openpilot.common.constants import CV
 from openpilot.common.params import ParamKeyFlag, Params
 from openpilot.selfdrive.car.audi_q3_topology import AudiQ3TopologyProbe
 from openpilot.selfdrive.car.car_events import CarEvents
-from openpilot.selfdrive.controls.controlsd import compute_alka_lat_active
-from openpilot.selfdrive.controls.lib.auto_overtake import AutoOvertakeController
+from openpilot.selfdrive.car.card import Car, TOPOLOGY_PROBE_SETTLE_FRAMES
+from openpilot.selfdrive.controls.controlsd import Controls, TIER3_GRA_MIN_SPEED_MS, compute_alka_lat_active
+from openpilot.selfdrive.controls.lib.auto_overtake import AutoOvertakeController, evaluate_vision_lane_clearance
 from openpilot.selfdrive.controls.lib.curve_speed import compute_curve_target_speed
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl, LongCtrlState, long_control_state_trans
@@ -25,6 +29,7 @@ from openpilot.selfdrive.controls.lib.proactive_longitudinal import (
   compute_proactive_accel,
 )
 from openpilot.selfdrive.controls.lib.turn_by_turn import TurnByTurnController, compute_nav_plan
+from openpilot.selfdrive.selfdrived.events import Events
 from openpilot.selfdrive.selfdrived.state import StateMachine
 
 EventName = log.OnroadEvent.EventName
@@ -496,6 +501,326 @@ class TestAudiQ3M3(unittest.TestCase):
     )
     planner.update(sm_cut)
     self.assertLessEqual(planner.output_a_target, -0.35)
+
+  # ---- M3 Iteration-2 Regression Tests (Fixes 1-7) ----
+  def test_fix1_desire_helper_auto_overtake_driver_abort_and_no_relatch(self) -> None:
+    def _drive_into_auto_overtake(dh: DesireHelper) -> None:
+      cs = car.CarState(vEgo=25.0, vCruise=108.0, gearShifter=GearShifter.drive)
+      for _ in range(80):
+        dh.update(cs, lateral_active=True, lane_change_prob=0.5, v_cruise=30.0, has_lead=True, v_lead=22.0, d_lead=40.0)
+      self.assertEqual(dh.desire, log.Desire.laneChangeLeft)
+      self.assertEqual(dh.lane_change_state, log.LaneChangeState.laneChangeStarting)
+
+    # Abort under ALKA (lateral_active=True) on brakePressed, steeringPressed, and opposite blinker
+    for abort_field in ("brakePressed", "steeringPressed", "rightBlinker"):
+      dh = DesireHelper(params=self.params)
+      _drive_into_auto_overtake(dh)
+      cs_abort = car.CarState(vEgo=25.0, vCruise=108.0, gearShifter=GearShifter.drive)
+      setattr(cs_abort, abort_field, True)
+      dh.update(cs_abort, lateral_active=True, lane_change_prob=0.5, v_cruise=30.0, has_lead=True, v_lead=22.0, d_lead=40.0)
+      self.assertEqual(dh.desire, log.Desire.none, f"DesireHelper did not clear desire on {abort_field}")
+      self.assertEqual(dh.lane_change_state, log.LaneChangeState.off, f"lane_change_state did not reset on {abort_field}")
+      self.assertEqual(dh.lane_change_direction, log.LaneChangeDirection.none)
+
+    # Completion via lane_change_prob < 0.02 MUST NOT re-latch within the same executing window
+    dh = DesireHelper(params=self.params)
+    _drive_into_auto_overtake(dh)
+    cs_ok = car.CarState(vEgo=25.0, vCruise=108.0, gearShifter=GearShifter.drive)
+    for _ in range(11):  # 0.55s >= LANE_CHANGE_START_TIME (0.5s)
+      dh.update(cs_ok, lateral_active=True, lane_change_prob=0.5, v_cruise=30.0, has_lead=True, v_lead=22.0, d_lead=40.0)
+    self.assertEqual(dh.desire, log.Desire.laneChangeLeft)
+
+    # Lane change finishes while overtake controller is still inside its 4.5s executing window
+    dh.update(cs_ok, lateral_active=True, lane_change_prob=0.01, v_cruise=30.0, has_lead=True, v_lead=22.0, d_lead=40.0)
+    assert dh.last_overtake_plan is not None
+    self.assertEqual(dh.last_overtake_plan.state, "executing")
+    self.assertEqual(dh.desire, log.Desire.none)
+    self.assertEqual(dh.lane_change_state, log.LaneChangeState.off)
+
+    # Subsequent frame in same executing window MUST stay off (no re-latch)
+    dh.update(cs_ok, lateral_active=True, lane_change_prob=0.5, v_cruise=30.0, has_lead=True, v_lead=22.0, d_lead=40.0)
+    self.assertEqual(dh.desire, log.Desire.none)
+    self.assertEqual(dh.lane_change_state, log.LaneChangeState.off)
+
+  def test_fix2_alka_rejects_critical_fault_and_init_events_while_preserving_f12(self) -> None:
+    CP = _make_audi_q3_cp(op_long=True)
+    cs = car.CarState(vEgo=18.0, standstill=False, brakePressed=True, gearShifter=GearShifter.drive)
+    cs.cruiseState.available = True
+    cs.cruiseState.enabled = False
+
+    ev = Events()
+    # F12 survival: buttonCancel and pedalPressed keep lat_active=True
+    for ok_event in (EventName.buttonCancel, EventName.pedalPressed):
+      ev.clear()
+      ev.add(ok_event)
+      self.assertTrue(compute_alka_lat_active(CP, cs, True, ev.to_msg()), f"ALKA wrongly disengaged on {ok_event}")
+
+    # Critical faults, init, and ALKA_DISENGAGE_EVENTS (as real Cap'n Proto OnroadEvent messages) MUST return False
+    for bad_event in (
+      EventName.processNotRunning,
+      EventName.commIssue,
+      EventName.calibrationInvalid,
+      EventName.selfdriveInitializing,
+      EventName.accFaulted,
+      EventName.overheat,
+      EventName.doorOpen,
+    ):
+      ev.clear()
+      ev.add(bad_event)
+      self.assertFalse(compute_alka_lat_active(CP, cs, True, ev.to_msg()), f"ALKA failed to disengage on {bad_event}")
+
+  def test_fix3_overtake_accel_boost_never_weakens_braking_during_lane_change(self) -> None:
+    CP = _make_audi_q3_cp(op_long=True)
+    planner = LongitudinalPlanner(CP, init_v=25.0, params=self.params)
+
+    # Drive 85 frames behind slow lead so overtake_plan enters "executing" with boost > 0
+    for _ in range(85):
+      sm = _make_sm(
+        v_ego=25.0,
+        v_cruise_kph=108.0,
+        desired_accel=0.2,
+        lead_present=True,
+        lead_d_rel=40.0,
+        lead_v_lead=22.0,
+      )
+      planner.update(sm)
+    self.assertEqual(planner.overtake_plan.state, "executing")
+    self.assertGreater(planner.overtake_plan.overtake_accel_boost, 0.2)
+
+    # Emergency braking (-3.5 m/s^2) during laneChangeStarting MUST preserve full -3.5 m/s^2
+    sm_eb = _make_sm(
+      v_ego=25.0,
+      v_cruise_kph=108.0,
+      desired_accel=-3.5,
+      lead_present=True,
+      lead_d_rel=40.0,
+      lead_v_lead=22.0,
+    )
+    sm_eb["modelV2"].meta.laneChangeState = log.LaneChangeState.laneChangeStarting
+    planner.update(sm_eb)
+    self.assertLessEqual(planner.output_a_target, -3.5 + 1e-6)
+
+    # Curve deceleration during laneChangeStarting MUST NOT be weakened by boost
+    planner_curve = LongitudinalPlanner(CP, init_v=25.0, params=self.params)
+    for _ in range(85):
+      planner_curve.update(_make_sm(v_ego=25.0, v_cruise_kph=108.0, desired_accel=0.2, lead_present=True, lead_d_rel=40.0, lead_v_lead=22.0))
+    sm_curve = _make_sm(v_ego=25.0, v_cruise_kph=108.0, desired_accel=0.5, curv_val=0.015, lead_present=False)
+    sm_curve["modelV2"].meta.laneChangeState = log.LaneChangeState.laneChangeStarting
+    planner_curve.update(sm_curve)
+    self.assertLess(planner_curve.output_a_target, -0.5)
+
+    # Clear acceleration (lead cleared, no curve/nav/proactive braking) STILL receives passing boost
+    planner_clear = LongitudinalPlanner(CP, init_v=25.0, params=self.params)
+    for _ in range(85):
+      planner_clear.update(_make_sm(v_ego=25.0, v_cruise_kph=108.0, desired_accel=0.2, lead_present=True, lead_d_rel=55.0, lead_v_lead=24.0))
+    self.assertEqual(planner_clear.overtake_plan.state, "executing")
+    sm_clear = _make_sm(v_ego=25.0, v_cruise_kph=108.0, desired_accel=0.2, lead_present=False)
+    sm_clear["modelV2"].meta.laneChangeState = log.LaneChangeState.laneChangeStarting
+    for _ in range(5):
+      planner_clear.update(sm_clear)
+    self.assertGreater(planner_clear.output_a_target, 0.35)
+
+  def test_fix4_evaluate_vision_lane_clearance_fail_closed(self) -> None:
+    def _mk_model(left_edge, left_lane, probs):
+      return SimpleNamespace(
+        roadEdges=[SimpleNamespace(y=left_edge), SimpleNamespace(y=[5.0, 5.0])],
+        laneLines=[
+          SimpleNamespace(y=[-5.0, -5.0]),
+          SimpleNamespace(y=left_lane),
+          SimpleNamespace(y=[1.8, 1.8]),
+          SimpleNamespace(y=[5.0, 5.0]),
+        ],
+        laneLineProbs=probs,
+      )
+
+    # NaN / Inf in roadEdges or laneLines -> fail-closed (False)
+    self.assertFalse(evaluate_vision_lane_clearance(_mk_model([float("nan")], [-1.8], [0.9, 0.9, 0.9, 0.9]), "left"))
+    self.assertFalse(evaluate_vision_lane_clearance(_mk_model([-5.0], [float("inf")], [0.9, 0.9, 0.9, 0.9]), "left"))
+
+    # NaN in outer laneLineProbs when clearance < 3.4 m -> fail-closed (False)
+    self.assertFalse(evaluate_vision_lane_clearance(_mk_model([-4.5], [-1.8], [float("nan"), 0.9, 0.9, 0.9]), "left"))
+
+    # NumPy arrays with 0.2 m barrier clearance -> fail-closed (False); wide 4.0 m clearance -> True
+    self.assertFalse(evaluate_vision_lane_clearance(
+      _mk_model(np.array([-2.0, -2.0]), np.array([-1.8, -1.8]), np.array([0.9, 0.9, 0.9, 0.9])), "left"
+    ))
+    self.assertTrue(evaluate_vision_lane_clearance(
+      _mk_model(np.array([-5.8, -5.8]), np.array([-1.8, -1.8]), np.array([0.9, 0.9, 0.9, 0.9])), "left"
+    ))
+
+    # Malformed model_v2 raising exception -> fail-closed (False); model_v2=None -> True
+    bad_model = SimpleNamespace(roadEdges=[object(), object()], laneLines=[object()] * 4, laneLineProbs=[0.9] * 4)
+    self.assertFalse(evaluate_vision_lane_clearance(bad_model, "left"))
+    self.assertTrue(evaluate_vision_lane_clearance(None, "left"))
+
+  def test_fix5_card_post_relay_settle_gate_prevents_t1_misclassification(self) -> None:
+    CP = _make_audi_q3_cp(op_long=True)
+    probe = AudiQ3TopologyProbe(CP, self.params, probe_frames=5)
+
+    class _FakeSM:
+      def __init__(self) -> None:
+        self.seen = {"pandaStates": False}
+        self._data: dict[str, list] = {"pandaStates": []}
+
+      def __getitem__(self, k: str):
+        return self._data[k]
+
+      def set_safety(self, model) -> None:
+        self.seen["pandaStates"] = True
+        self._data["pandaStates"] = [log.PandaState.new_message(safetyModel=model)]
+
+    fake_card = Car.__new__(Car)
+    fake_card.initialized_prev = True
+    fake_card.topology_probe = probe
+    fake_card._topology_relay_settle_frames = 0
+    fake_card.sm = _FakeSM()
+
+    # Pre-relay frame where 0x122 is still bridged onto Bus 0 (would contaminate T2 -> T1)
+    pre_relay_frame = [(0, [(0x0FD, b"\x00" * 8, 0), (0x120, b"\x00" * 8, 0), (0x122, b"\x00" * 8, 0)])]
+    t2_clean_frame = [(0, [
+      (0x0FD, b"\x00" * 8, 0),
+      (0x120, b"\x00" * 8, 0),
+      (0x126, b"\x00" * 8, 2),
+      (0x122, b"\x00" * 8, 2),
+      (0x30F, b"\x00" * 8, 0),
+    ])]
+
+    # 1. Before pandaStates is seen -> ignored
+    fake_card._maybe_feed_topology_probe(pre_relay_frame)
+    self.assertEqual(probe.frames, 0)
+
+    # 2. While safetyModel is elm327 / noOutput / silent / allOutput -> ignored
+    SM = car.CarParams.SafetyModel
+    for pre_model in (SM.elm327, SM.noOutput, SM.silent, SM.allOutput):
+      fake_card.sm.set_safety(pre_model)
+      fake_card._maybe_feed_topology_probe(pre_relay_frame)
+      self.assertEqual(probe.frames, 0, f"Probe fed during pre-relay safetyModel={pre_model}")
+
+    # 3. Switch to volkswagen: first TOPOLOGY_PROBE_SETTLE_FRAMES frames discarded (even with stale Bus 0 0x122)
+    fake_card.sm.set_safety(SM.volkswagen)
+    for _ in range(TOPOLOGY_PROBE_SETTLE_FRAMES):
+      fake_card._maybe_feed_topology_probe(pre_relay_frame)
+    self.assertEqual(probe.frames, 0)
+
+    # 4. Next 5 clean post-relay T2 frames classify cleanly as T2 (Tier 1)
+    for _ in range(5):
+      fake_card._maybe_feed_topology_probe(t2_clean_frame)
+    self.assertTrue(probe.done)
+    assert probe.result is not None
+    self.assertEqual(probe.result["topology_id"], "T2")
+    self.assertEqual(probe.result["longitudinal_tier"], 1)
+
+  def test_fix6_proactive_and_tbt_nan_negative_dt_overflow_and_param_parsing(self) -> None:
+    # ProactiveLongitudinalController: NaN / negative dt and invalid preview_profile
+    p_ctrl = ProactiveLongitudinalController(dt=0.05, params=self.params)
+    p_ctrl.update(25.0, 1.0, adjacent_targets=[{"d_rel": 25.0, "y_rel": 2.4, "v_rel": -2.0, "v_y_rel": -0.6}])
+    self.assertAlmostEqual(p_ctrl.cut_in_hold_timer, 1.0, places=3)
+
+    res_nan_dt = p_ctrl.update(25.0, 1.0, adjacent_targets=[], dt=float("nan"))
+    self.assertTrue(math.isfinite(p_ctrl.cut_in_hold_timer))
+    self.assertLessEqual(res_nan_dt.a_max_clamp, 0.0)
+
+    timer_before_neg = p_ctrl.cut_in_hold_timer
+    p_ctrl.update(25.0, 1.0, adjacent_targets=[], dt=-10.0)
+    self.assertAlmostEqual(p_ctrl.cut_in_hold_timer, timer_before_neg, places=6)
+
+    res_bad_prof = p_ctrl.update(16.67, 0.3, stop_distance_m=105.0, preview_profile="invalid")  # type: ignore[arg-type]
+    self.assertTrue(res_bad_prof.early_stop_active)
+
+    # Overflow protection on huge finite speeds (1e200)
+    res_big = compute_proactive_accel(
+      v_ego=1e200,
+      a_desired=0.5,
+      adjacent_targets=[{"d_rel": 20.0, "y_rel": 2.0, "v_rel": -1e200, "v_y_rel": -1.0}],
+      stop_distance_m=50.0,
+    )
+    self.assertTrue(math.isfinite(res_big.a_target))
+    self.assertLessEqual(res_big.a_target, 0.0)
+
+    # TurnByTurnController: NaN / negative dt never poisons _travelled; 1e200 never raises OverflowError
+    tbt = TurnByTurnController(dt=0.05, params=self.params)
+    maneuver = {"maneuver_type": "exit_right", "distance_m": 80.0, "target_speed_mps": 13.9, "road_name": "國道"}
+    r1 = tbt.update(25.0, maneuver=maneuver, enabled=True, dt=float("nan"))
+    self.assertEqual(r1.desire, "laneChangeRight")
+    self.assertTrue(math.isfinite(tbt._travelled))
+    r2 = tbt.update(25.0, maneuver=maneuver, enabled=True, dt=-5.0)
+    self.assertEqual(r2.desire, "laneChangeRight")
+    self.assertTrue(math.isfinite(tbt._travelled))
+
+    nav_big = compute_nav_plan({"maneuver_type": "exit_right", "distance_m": 100.0, "target_speed_mps": 1e200}, 1e200)
+    self.assertTrue(math.isfinite(nav_big.v_target_nav))
+    self.assertTrue(math.isfinite(nav_big.a_target_nav))
+
+    # String "0" from non-C++ params wrapper disables TurnByTurnController
+    class _StrParams:
+      def get(self, key: str, return_default: bool = False):
+        if key == "TurnByTurnEnabled":
+          return "0"
+        return json.dumps(maneuver)
+
+    tbt_str = TurnByTurnController(dt=0.05, params=_StrParams())
+    r_disabled = tbt_str.update(25.0)
+    self.assertEqual(r_disabled.desire, "none")
+    self.assertEqual(r_disabled.a_target_nav, 0.0)
+
+  def test_fix7_tier3_set_speed_floor_and_params_thread_bypass(self) -> None:
+    CP = _make_audi_q3_cp(op_long=False)  # Tier 3 (pcmCruise=True)
+    ctrl = Controls.__new__(Controls)
+    ctrl.CP = CP
+    ctrl.v_tsc_enabled = True
+    ctrl.v_target_curve = 4.0  # 14.4 km/h (< 30 km/h GRA floor)
+    ctrl.curvature = 0.0
+    ctrl.desired_curvature = 0.0
+    ctrl.calibrated_pose = None
+    ctrl.steer_limited_by_safety = False
+    ctrl.LoC = LongControl(CP)
+
+    sent: dict[str, object] = {}
+
+    class _FakePM:
+      def send(self, service: str, msg) -> None:
+        sent[service] = msg
+
+    class _FakeSM:
+      def __init__(self, v_cruise_cluster_kph: float) -> None:
+        cs = car.CarState(vEgo=5.0, vCruiseCluster=v_cruise_cluster_kph, canValid=True)
+        self._d = {
+          "carState": cs,
+          "longitudinalPlan": log.LongitudinalPlan.new_message(),
+          "selfdriveState": log.SelfdriveState.new_message(),
+          "driverAssistance": log.DriverAssistance.new_message(),
+          "driverMonitoringState": log.DriverMonitoringState.new_message(),
+          "carOutput": car.CarOutput.new_message(),
+        }
+        self.valid = {"driverAssistance": False}
+        self.logMonoTime = {"longitudinalPlan": 0, "modelV2": 0}
+
+      def __getitem__(self, k: str):
+        return self._d[k]
+
+    ctrl.pm = _FakePM()
+    lac_log = log.ControlsState.LateralTorqueState.new_message()
+
+    # Case 1: vCruiseCluster = 20 km/h (< 30 km/h) -> hudControl.setSpeed MUST NOT exceed 20 km/h
+    ctrl.sm = _FakeSM(20.0)
+    ctrl.publish(car.CarControl.new_message(), lac_log)
+    cc_low = sent["carControl"].carControl
+    self.assertAlmostEqual(cc_low.hudControl.setSpeed, 20.0 * CV.KPH_TO_MS, places=4)
+
+    # Case 2: vCruiseCluster = 80 km/h -> slows down to 30 km/h GRA floor
+    ctrl.sm = _FakeSM(80.0)
+    ctrl.publish(car.CarControl.new_message(), lac_log)
+    cc_high = sent["carControl"].carControl
+    self.assertAlmostEqual(cc_high.hudControl.setSpeed, TIER3_GRA_MIN_SPEED_MS, places=4)
+
+    # Params refresh efficiency: _refresh_params reads immediately when called directly
+    ctrl.params = self.params
+    self.params.put_bool("AlwaysOnLateral", False, block=True)
+    ctrl._refresh_params()
+    self.assertFalse(ctrl.always_on_lateral_enabled)
+    self.params.put_bool("AlwaysOnLateral", True, block=True)
+    ctrl._refresh_params()
+    self.assertTrue(ctrl.always_on_lateral_enabled)
 
 
 if __name__ == "__main__":

@@ -25,6 +25,19 @@ from openpilot.selfdrive.car.audi_q3_topology import AudiQ3TopologyProbe
 REPLAY = "REPLAY" in os.environ
 
 EventName = log.OnroadEvent.EventName
+SafetyModel = car.CarParams.SafetyModel
+
+PRE_RELAY_SAFETY_MODELS = frozenset({
+  SafetyModel.elm327,
+  SafetyModel.noOutput,
+  SafetyModel.silent,
+  SafetyModel.allOutput,
+  "elm327",
+  "noOutput",
+  "silent",
+  "allOutput",
+})
+TOPOLOGY_PROBE_SETTLE_FRAMES = 5
 
 # forward
 carlog.addHandler(ForwardingHandler(cloudlog))
@@ -159,12 +172,35 @@ class Car:
 
     # Audi Q3 custom harness: classify the real CAN topology once the relay is open (after CI.init)
     self.topology_probe = AudiQ3TopologyProbe(self.CP, self.params)
+    self._topology_relay_settle_frames = 0
 
     self.is_metric = self.params.get_bool("IsMetric")
     self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
 
     # card is driven by can recv, expected at 100Hz
     self.rk = Ratekeeper(100, print_delay_threshold=None)
+
+  def _is_post_relay_safety_active(self) -> bool:
+    if not self.sm.seen['pandaStates']:
+      return False
+    panda_states = self.sm['pandaStates']
+    if len(panda_states) == 0:
+      return False
+    return any(
+      getattr(ps.safetyModel, "raw", ps.safetyModel) not in PRE_RELAY_SAFETY_MODELS
+      for ps in panda_states
+    )
+
+  def _maybe_feed_topology_probe(self, can_list) -> None:
+    if not self.initialized_prev or self.topology_probe.done:
+      return
+    if not self._is_post_relay_safety_active():
+      self._topology_relay_settle_frames = 0
+      return
+    if self._topology_relay_settle_frames < TOPOLOGY_PROBE_SETTLE_FRAMES:
+      self._topology_relay_settle_frames += 1
+      return
+    self.topology_probe.feed(can_list)
 
   def state_update(self) -> tuple[car.CarState, structs.RadarDataT | None]:
     """carState update loop, driven by can"""
@@ -178,11 +214,10 @@ class Car:
     # Update radar tracks from CAN
     RD: structs.RadarDataT | None = self.RI.update(can_list)
 
-    # Post-relay custom harness topology probe (relay opens once CI.init ran and ControlsReady is set)
-    if self.initialized_prev and not self.topology_probe.done:
-      self.topology_probe.feed(can_list)
-
     self.sm.update(0)
+
+    # Post-relay custom harness topology probe (wait for pandad car safety mode + settle frames)
+    self._maybe_feed_topology_probe(can_list)
 
     can_rcv_valid = len(can_strs) > 0
 

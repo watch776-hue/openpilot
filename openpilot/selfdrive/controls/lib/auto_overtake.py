@@ -9,7 +9,7 @@ Provides two driver-assistance lane-change modes gated by a strict dual safety i
      then issues `laneChangeLeft` / `laneChangeRight` without requiring steering wheel torque nudge.
 2. Highway Automatic Overtaking (`HighwayAutoOvertake`, default ON):
    - Active when `v_ego >= 20.8 m/s` (75 km/h), `v_cruise >= 22.2 m/s` (80 km/h), and a slow lead
-     vehicle (`v_lead < v_cruise - 3.0 m/s`, within `85 m`) persists for `>= 2.5 s`.
+     vehicle (`v_lead < v_cruise - 3.0 m/s`, within `65 m`) persists for `>= 2.5 s`.
    - Enters a `1.5 s` Traditional Chinese (`zh-TW`) countdown, then issues the passing lane-change
      desire (`laneChangeLeft` for LHD / `laneChangeRight` for RHD) plus a passing acceleration boost
      toward `v_cruise`.
@@ -81,13 +81,15 @@ def _read_bool_param(params, key: str, default: bool) -> bool:
 
 def evaluate_vision_lane_clearance(model_v2, direction: str) -> bool:
   """Check modelV2 roadEdges & laneLineProbs to verify a drivable adjacent lane exists."""
-  if model_v2 is None or direction not in ("left", "right"):
+  if model_v2 is None:
     return True
+  if direction not in ("left", "right"):
+    return False
   try:
     road_edges = getattr(model_v2, "roadEdges", None)
     lane_lines = getattr(model_v2, "laneLines", None)
     lane_probs = getattr(model_v2, "laneLineProbs", None)
-    if not road_edges or len(road_edges) < 2 or not lane_lines or len(lane_lines) < 4:
+    if road_edges is None or len(road_edges) < 2 or lane_lines is None or len(lane_lines) < 4:
       return True
 
     # Openpilot convention: y > 0 is left in some frames or y < 0 is left depending on coordinate frame.
@@ -95,23 +97,29 @@ def evaluate_vision_lane_clearance(model_v2, direction: str) -> bool:
     if direction == "left":
       edge_y_list = road_edges[0].y
       lane_y_list = lane_lines[1].y
-      outer_prob = float(lane_probs[0]) if lane_probs and len(lane_probs) >= 4 else 1.0
+      outer_prob = float(lane_probs[0]) if lane_probs is not None and len(lane_probs) >= 4 else 1.0
     else:
       edge_y_list = road_edges[1].y
       lane_y_list = lane_lines[2].y
-      outer_prob = float(lane_probs[3]) if lane_probs and len(lane_probs) >= 4 else 1.0
+      outer_prob = float(lane_probs[3]) if lane_probs is not None and len(lane_probs) >= 4 else 1.0
 
-    if not edge_y_list or not lane_y_list:
+    if edge_y_list is None or lane_y_list is None or len(edge_y_list) == 0 or len(lane_y_list) == 0:
       return True
 
-    clearance = abs(float(edge_y_list[0]) - float(lane_y_list[0]))
-    if clearance < VISION_MIN_LANE_WIDTH_M:
+    edge_y = float(edge_y_list[0])
+    lane_y = float(lane_y_list[0])
+    if not (math.isfinite(edge_y) and math.isfinite(lane_y)):
       return False
-    if outer_prob < VISION_MIN_LANE_PROB and clearance < VISION_MIN_LANE_WIDTH_M + 1.0:
+
+    clearance = abs(edge_y - lane_y)
+    if not math.isfinite(clearance) or clearance < VISION_MIN_LANE_WIDTH_M:
       return False
+    if clearance < VISION_MIN_LANE_WIDTH_M + 1.0:
+      if not math.isfinite(outer_prob) or outer_prob < VISION_MIN_LANE_PROB:
+        return False
     return True
   except Exception:
-    return True
+    return False
 
 
 def _idle_result() -> OvertakePlanResult:
