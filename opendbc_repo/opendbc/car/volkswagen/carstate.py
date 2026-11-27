@@ -20,6 +20,9 @@ _MQB_SAFETY_RX_MAX_COUNTERS: dict[int, int | None] = {
 }
 
 
+_MQB_SAFETY_RX_MAX_LAG_NS = 950_000_000  # 0.95s (< 1.00s Panda safety_tick lag threshold)
+
+
 class CarState(CarStateBase):
   def __init__(self, CP):
     super().__init__(CP)
@@ -39,20 +42,52 @@ class CarState(CarStateBase):
     self.gra_stock_values = {"COUNTER": 0}
     self.klr_stock_values = {}
     self.acc_type = 2 if (CP.openpilotLongitudinalControl or CP.carFingerprint == CAR.AUDI_Q3_MK2) else 0
+    self._radar_was_none = self.CAN.radar is None
+    self._acc_06_baseline_last_ts = -1
+    self._acc_06_baseline_first_seen = 0
     self.uds_radar_reawakened = False
+    self.mqb_safety_rx_healthy = False
     self.pcm_controls_allowed = False
+    self.panda_op_controls_allowed = True
     self.panda_alka_allowed = False
+    self._op_disengaged_latch = False
     self._pcm_acc_main_on = False
     self._pcm_vehicle_moving = False
     self._pcm_cruise_engaged_prev = False
+    self._pcm_gas_pressed = False
     self._pcm_brake_switch = False
     self._pcm_brake_pressure = False
     self._pcm_brake_prev = False
+    self._gra_set_prev = False
+    self._gra_resume_prev = False
     self._pcm_rx_cnt_state: dict[int, tuple[int, int]] = {}
+    self._pcm_rx_valid: dict[int, bool] = {}
+    self._pcm_rx_last_ts: dict[int, int] = {}
+    self._first_pt_rx_ts: int | None = None
+    self._latest_rx_ts: int | None = None
+    self._first_pt_rx_seen = False
+    self._empty_raw_updates = 0
     self._pcm_can_valid_seen = False
     self._pcm_raw_step_done = False
     self.travel_assist_available = False
     self.curvature_meas = 0.
+
+  def _compute_mqb_safety_rx_healthy(self, ref_ts_ns: int | None) -> bool:
+    if not self._pcm_rx_valid or self._empty_raw_updates >= 95:
+      return False
+    if any(not v for v in self._pcm_rx_valid.values()):
+      return False
+    if ref_ts_ns is not None and ref_ts_ns >= 0:
+      for last_ts in self._pcm_rx_last_ts.values():
+        if (ref_ts_ns - last_ts) > _MQB_SAFETY_RX_MAX_LAG_NS:
+          return False
+      if (
+        self._first_pt_rx_ts is not None
+        and (ref_ts_ns - self._first_pt_rx_ts) > _MQB_SAFETY_RX_MAX_LAG_NS
+        and len(self._pcm_rx_valid) < len(_MQB_SAFETY_RX_MAX_COUNTERS)
+      ):
+        return False
+    return True
 
   def update_mqb_pcm_from_raw_packets(self, can_packets) -> None:
     pt_bus = CanBus(self.CP).pt
@@ -60,13 +95,27 @@ class CarState(CarStateBase):
       can_packets if (can_packets and isinstance(can_packets[0], (list, tuple)))
       else ([can_packets] if can_packets else [])
     )
+    saw_whitelisted_pt = False
     for entry in entries:
+      entry_ts: int | None = None
+      if len(entry) >= 1 and isinstance(entry[0], (int, float)):
+        entry_ts = int(entry[0])
+        if entry_ts >= 0:
+          self._latest_rx_ts = entry_ts
       frames = entry[1] if len(entry) >= 2 else ()
       for msg in frames:
         addr, dat, src = msg
         whitelisted = (src == pt_bus and len(dat) == 8 and addr in _MQB_SAFETY_RX_MAX_COUNTERS)
         valid = True
         if whitelisted:
+          saw_whitelisted_pt = True
+          self._first_pt_rx_seen = True
+          self._empty_raw_updates = 0
+          if entry_ts is not None and entry_ts >= 0:
+            if self._first_pt_rx_ts is None:
+              self._first_pt_rx_ts = entry_ts
+            self._pcm_rx_last_ts[addr] = entry_ts
+
           max_cnt = _MQB_SAFETY_RX_MAX_COUNTERS[addr]
           if max_cnt is not None:
             valid_crc = mqbcan.volkswagen_mqb_meb_checksum(addr, None, bytearray(dat)) == dat[0]
@@ -77,8 +126,10 @@ class CarState(CarStateBase):
             self._pcm_rx_cnt_state[addr] = (cnt, wrong_cnt)
             valid = bool(valid_crc and wrong_cnt < 5)
 
+          self._pcm_rx_valid[addr] = valid
           if not valid:
             self.pcm_controls_allowed = False
+            self._op_disengaged_latch = True
             self._pcm_acc_main_on = False
           else:
             if addr == 0x0B2:  # ESP_19 wheel speeds
@@ -86,17 +137,34 @@ class CarState(CarStateBase):
             elif addr == 0x120:  # TSK_06
               tsk_status = dat[3] & 0x07
               cruise_engaged = tsk_status in (3, 4, 5)
-              self._pcm_acc_main_on = cruise_engaged or (tsk_status == 2)
-              if not cruise_engaged:
-                self.pcm_controls_allowed = False
-              if cruise_engaged and not self._pcm_cruise_engaged_prev:
-                self.pcm_controls_allowed = True
-              self._pcm_cruise_engaged_prev = cruise_engaged
+              acc_main_on_cand = cruise_engaged or (tsk_status == 2)
+              rx_healthy_now = self._compute_mqb_safety_rx_healthy(entry_ts)
+              self._pcm_acc_main_on = bool(acc_main_on_cand and rx_healthy_now)
+              if not self.CP.openpilotLongitudinalControl:
+                if not cruise_engaged:
+                  self.pcm_controls_allowed = False
+                if cruise_engaged and not self._pcm_cruise_engaged_prev and rx_healthy_now:
+                  self.pcm_controls_allowed = True
+                self._pcm_cruise_engaged_prev = cruise_engaged
               if not self._pcm_acc_main_on:
                 self.pcm_controls_allowed = False
-            elif addr == 0x12B:  # GRA_ACC_01.GRA_Abbrechen (bit 13)
+                self._op_disengaged_latch = True
+            elif addr == 0x12B:  # GRA_ACC_01 (Set bit 16, Resume bit 19, Cancel bit 13)
+              if self.CP.openpilotLongitudinalControl:
+                set_btn = bool(dat[2] & 0x01)
+                res_btn = bool((dat[2] >> 3) & 0x01)
+                if (self._gra_set_prev and not set_btn) or (self._gra_resume_prev and not res_btn):
+                  if self._pcm_acc_main_on and self._compute_mqb_safety_rx_healthy(entry_ts):
+                    self._op_disengaged_latch = False
+                  else:
+                    self._op_disengaged_latch = True
+                self._gra_set_prev = set_btn
+                self._gra_resume_prev = res_btn
               if (dat[1] >> 5) & 0x01:
                 self.pcm_controls_allowed = False
+                self._op_disengaged_latch = True
+            elif addr == 0x121:  # Motor_20.MO_Fahrpedalrohwert_01
+              self._pcm_gas_pressed = ((int.from_bytes(dat[0:4], "little") >> 12) & 0xFF) != 0
             elif addr == 0x3BE:  # Motor_14.MO_Fahrer_bremst (bit 28)
               self._pcm_brake_switch = bool((dat[3] >> 4) & 0x01)
             elif addr == 0x106:  # ESP_05.ESP_Fahrer_bremst (bit 26)
@@ -105,9 +173,22 @@ class CarState(CarStateBase):
         brake_pressed = self._pcm_brake_switch or self._pcm_brake_pressure
         if brake_pressed and (not self._pcm_brake_prev or self._pcm_vehicle_moving):
           self.pcm_controls_allowed = False
+          self._op_disengaged_latch = True
         self._pcm_brake_prev = brake_pressed
 
-    self.panda_alka_allowed = bool(self._pcm_acc_main_on and self._pcm_vehicle_moving)
+    if not saw_whitelisted_pt and self._first_pt_rx_seen:
+      self._empty_raw_updates += 1
+
+    self.mqb_safety_rx_healthy = self._compute_mqb_safety_rx_healthy(self._latest_rx_ts)
+    if not self.mqb_safety_rx_healthy:
+      self.pcm_controls_allowed = False
+      self._op_disengaged_latch = True
+      self._pcm_acc_main_on = False
+
+    self.panda_alka_allowed = bool(self.mqb_safety_rx_healthy and self._pcm_acc_main_on and self._pcm_vehicle_moving)
+    self.panda_op_controls_allowed = bool(
+      self.mqb_safety_rx_healthy and self._pcm_acc_main_on and not self._op_disengaged_latch
+    )
     self._pcm_raw_step_done = True
 
   @staticmethod
@@ -241,11 +322,23 @@ class CarState(CarStateBase):
       cruise_speed_kph = 0.0
       acc_06_state = pt_cp.message_states.get(0x122)
       if acc_06_state is not None:
-        if bool(acc_06_state.timestamps) or acc_06_state.first_seen_nanos > 0 or acc_06_state.counter_fail > 0:
+        has_new_ts = bool(acc_06_state.timestamps) and acc_06_state.timestamps[-1] > self._acc_06_baseline_last_ts
+        has_new_first_seen = (
+          acc_06_state.first_seen_nanos > self._acc_06_baseline_first_seen
+          and (self._radar_was_none or self._acc_06_baseline_last_ts < 0)
+        )
+        if has_new_ts or acc_06_state.counter_fail > 0 or has_new_first_seen:
           self.uds_radar_reawakened = True
         # Prevent rogue/static 0x122 frames from tripping counter_fail >= MAX_BAD_COUNTER and masking accFaulted with canError
         acc_06_state.counter_fail = 0
     else:
+      self._radar_was_none = False
+      acc_06_pt_state = pt_cp.message_states.get(0x122)
+      if acc_06_pt_state is not None:
+        if acc_06_pt_state.timestamps:
+          self._acc_06_baseline_last_ts = acc_06_pt_state.timestamps[-1]
+        self._acc_06_baseline_first_seen = acc_06_pt_state.first_seen_nanos
+        acc_06_pt_state.counter_fail = 0
       preferred_radar_cp = (
         alt_cp if (alt_cp is not None and can_bus.radar == can_bus.alt) else
         cam_cp if can_bus.radar == can_bus.cam else
@@ -313,25 +406,49 @@ class CarState(CarStateBase):
     if not self._pcm_raw_step_done:
       cruise_engaged = bool(ret.cruiseState.enabled)
       cruise_available = bool(ret.cruiseState.available)
-      gra_cancel = bool(self.gra_stock_values.get("GRA_Abbrechen", 0)) if isinstance(self.gra_stock_values, dict) else False
+      gra_dict = self.gra_stock_values if isinstance(self.gra_stock_values, dict) else {}
+      gra_cancel = bool(gra_dict.get("GRA_Abbrechen", 0))
+      set_btn = bool(gra_dict.get("GRA_Tip_Setzen", 0))
+      res_btn = bool(gra_dict.get("GRA_Tip_Wiederaufnahme", 0))
       vehicle_moving = bool(ret.vEgoRaw > 0)
+      if (self._gra_set_prev and not set_btn) or (self._gra_resume_prev and not res_btn):
+        self._op_disengaged_latch = not cruise_available
+      self._gra_set_prev = set_btn
+      self._gra_resume_prev = res_btn
       if not cruise_engaged or not cruise_available:
         self.pcm_controls_allowed = False
       elif cruise_engaged and not self._pcm_cruise_engaged_prev and not ret.brakePressed and not gra_cancel:
         self.pcm_controls_allowed = True
       self._pcm_cruise_engaged_prev = cruise_engaged
-      if gra_cancel or (ret.brakePressed and (not self._pcm_brake_prev or vehicle_moving)):
+      if not cruise_available or gra_cancel or (ret.brakePressed and (not self._pcm_brake_prev or vehicle_moving)):
         self.pcm_controls_allowed = False
+        self._op_disengaged_latch = True
       self._pcm_brake_prev = bool(ret.brakePressed)
+      self._pcm_gas_pressed = bool(ret.gasPressed)
       self._pcm_acc_main_on = cruise_available
       self._pcm_vehicle_moving = vehicle_moving
-      self.panda_alka_allowed = bool(cruise_available and vehicle_moving)
+      self.mqb_safety_rx_healthy = not bool(ret.accFaulted)
+      self.panda_alka_allowed = bool(self.mqb_safety_rx_healthy and cruise_available and vehicle_moving)
+      self.panda_op_controls_allowed = bool(
+        self.mqb_safety_rx_healthy and cruise_available and not self._op_disengaged_latch
+      )
 
     raw_tracked = self._pcm_raw_step_done
     self._pcm_raw_step_done = False
-    if ret.accFaulted or ((not raw_tracked or self._pcm_can_valid_seen) and (not ret.cruiseState.enabled or not ret.cruiseState.available)):
+    if ret.accFaulted:
       self.pcm_controls_allowed = False
-    if ((not raw_tracked or self._pcm_can_valid_seen) and not ret.cruiseState.available) or (self._pcm_can_valid_seen and ret.vEgoRaw <= 0):
+      self._op_disengaged_latch = True
+      self.panda_op_controls_allowed = False
+    elif (not raw_tracked or self._pcm_can_valid_seen) and (not ret.cruiseState.enabled or not ret.cruiseState.available):
+      self.pcm_controls_allowed = False
+    if (not raw_tracked or self._pcm_can_valid_seen) and not ret.cruiseState.available:
+      self._op_disengaged_latch = True
+      self.panda_op_controls_allowed = False
+    if (
+      ((not raw_tracked or self._pcm_can_valid_seen) and not ret.cruiseState.available)
+      or (self._pcm_can_valid_seen and ret.vEgoRaw <= 0)
+      or self.uds_radar_reawakened
+    ):
       self.panda_alka_allowed = False
 
     ret.buttonEvents = self.create_button_events(pt_cp, self.CCP.BUTTONS)

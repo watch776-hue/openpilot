@@ -132,6 +132,20 @@ class CarController(CarControllerBase):
     self.CAN = CanBus(self.CP)
     uds_radar_reawakened = bool(getattr(CS, "uds_radar_reawakened", False))
     op_long_allowed = bool(self.CP.openpilotLongitudinalControl and not uds_radar_reawakened)
+    is_mqb_platform = not bool(self.CP.flags & (VolkswagenFlags.PQ | VolkswagenFlags.MLB | VolkswagenFlags.MEB))
+    mqb_safety_rx_healthy = bool(getattr(CS, "mqb_safety_rx_healthy", True)) if is_mqb_platform else True
+    panda_op_controls_allowed = bool(getattr(CS, "panda_op_controls_allowed", True)) if is_mqb_platform else True
+    raw_gas_pressed = bool(CS.out.gasPressed or (is_mqb_platform and getattr(CS, "_pcm_gas_pressed", False)))
+    mqb_effective_long_active = bool(
+      CC.longActive
+      and not raw_gas_pressed
+      and not CS.out.brakePressed
+      and CS.out.cruiseState.available
+      and not CS.out.accFaulted
+      and CS.out.canValid
+      and mqb_safety_rx_healthy
+      and panda_op_controls_allowed
+    )
     self.aeb_spoof_enabled = bool(
       op_long_allowed
       and any(cfg.safetyParam & VolkswagenSafetyFlags.AEB_SPOOF for cfg in self.CP.safetyConfigs)
@@ -191,13 +205,27 @@ class CarController(CarControllerBase):
           and CS.out.vEgoRaw > 0
           and CS.out.canValid
           and not CS.out.steerFaultPermanent
+          and mqb_safety_rx_healthy
           and getattr(CS, "panda_alka_allowed", True)
+        )
+        op_long_lat_allowed = bool(
+          op_long_allowed
+          and CC.longActive
+          and CS.out.canValid
+          and not CS.out.accFaulted
+          and mqb_safety_rx_healthy
+          and panda_op_controls_allowed
         )
         mqb_controls_lat_allowed = bool(
           CS.out.cruiseState.available
           and (
-            op_long_allowed
-            or (self.CP.pcmCruise and getattr(CS, "pcm_controls_allowed", False) and CS.out.canValid)
+            op_long_lat_allowed
+            or (
+              self.CP.pcmCruise
+              and getattr(CS, "pcm_controls_allowed", False)
+              and CS.out.canValid
+              and mqb_safety_rx_healthy
+            )
           )
         )
         mqb_lat_allowed = (not is_mqb) or alka_allowed or mqb_controls_lat_allowed
@@ -242,7 +270,7 @@ class CarController(CarControllerBase):
           else:
             self._hca_envelope_standby = False
 
-          if self.apply_torque_last != 0 and alka_allowed:
+          if self.apply_torque_last != 0 and mqb_lat_allowed:
             apply_torque = apply_driver_steer_torque_limits(0, self.apply_torque_last, safe_driver_torque, self.CCP)
           else:
             apply_torque = 0
@@ -286,14 +314,14 @@ class CarController(CarControllerBase):
                                                            CS.out.vEgoRaw * CV.MS_TO_KPH, CS.travel_assist_available))
 
         else:
-          effective_long_active = bool(CC.longActive and not CS.out.gasPressed)
+          effective_long_active = mqb_effective_long_active if self.CCS is mqbcan else bool(CC.longActive and not CS.out.gasPressed)
           stopping = effective_long_active and (actuators.longControlState == LongCtrlState.stopping)
           starting = effective_long_active and (
             actuators.longControlState == LongCtrlState.starting
             or (actuators.longControlState == LongCtrlState.pid and (CS.esp_hold_confirmation or CS.out.vEgo < 0.25))
           )
           esp_hold = effective_long_active and bool(CS.esp_hold_confirmation)
-          gas_override = bool(CC.enabled and (CC.cruiseControl.override or CS.out.gasPressed))
+          gas_override = bool(CC.enabled and (CC.cruiseControl.override or raw_gas_pressed))
           if self.CCS is mqbcan:
             acc_control = self.CCS.acc_control_value(
               CS.out.cruiseState.available, CS.out.accFaulted, effective_long_active, gas_override=gas_override
@@ -348,8 +376,8 @@ class CarController(CarControllerBase):
         ):
           lead_distance = 512 if CS.upscale_lead_car_signal else 8
         if self.CCS is mqbcan:
-          effective_long_active = bool(CC.longActive and not CS.out.gasPressed)
-          gas_override = bool(CC.enabled and (CC.cruiseControl.override or CS.out.gasPressed))
+          effective_long_active = mqb_effective_long_active
+          gas_override = bool(CC.enabled and (CC.cruiseControl.override or raw_gas_pressed))
           acc_hud_status = self.CCS.acc_hud_status_value(
             CS.out.cruiseState.available, CS.out.accFaulted, effective_long_active, gas_override=gas_override
           )
@@ -366,14 +394,14 @@ class CarController(CarControllerBase):
     gra_stock = CS.gra_stock_values if isinstance(CS.gra_stock_values, dict) else {"COUNTER": 0}
     gra_counter = int(gra_stock.get("COUNTER", 0))
     gra_send_ready = self.CP.pcmCruise and (gra_counter != self.gra_acc_counter_last)
-    is_mqb = not bool(self.CP.flags & (VolkswagenFlags.PQ | VolkswagenFlags.MLB | VolkswagenFlags.MEB))
-    pcm_controls_allowed = bool(getattr(CS, "pcm_controls_allowed", False)) if is_mqb else True
+    pcm_controls_allowed = bool(getattr(CS, "pcm_controls_allowed", False)) if is_mqb_platform else True
     resume_allowed = bool(
       pcm_controls_allowed
+      and mqb_safety_rx_healthy
       and CC.enabled
       and CS.out.cruiseState.enabled
       and CS.out.cruiseState.available
-      and not CS.out.gasPressed
+      and not raw_gas_pressed
       and not CS.out.brakePressed
       and not CS.out.accFaulted
       and CS.out.canValid

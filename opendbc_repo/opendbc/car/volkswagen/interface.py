@@ -31,7 +31,8 @@ from opendbc.car.volkswagen.values import (
 
 RADAR_UDS_TX_ADDR = 0x757
 RADAR_ACC_06_ADDR = 0x122
-MOTION_CHECK_PT_ADDRS = frozenset({0x0B2, 0x0FD, 0x121, 0x30B})
+SPEED_CHECK_PT_ADDRS = frozenset({0x0B2, 0x0FD, 0x30B})
+GAS_CHECK_PT_ADDRS = frozenset({0x121})
 
 
 def _read_param_raw(key: str) -> str | None:
@@ -210,12 +211,19 @@ def _upgrade_cp_to_tier2(CP: structs.CarParams) -> None:
     carlog.exception("Failed to upgrade CarParams to Tier 2 in-place")
 
 
-def _packets_have_pt_motion_source(can_packets, pt_bus: int) -> bool:
+def _packets_have_pt_speed_and_gas(can_packets, pt_bus: int) -> bool:
+  saw_speed = False
+  saw_gas = False
   for packet in can_packets:
     for msg in packet:
       addr, dat, src = msg
-      if src == pt_bus and len(dat) >= 8 and addr in MOTION_CHECK_PT_ADDRS:
-        return True
+      if src == pt_bus and len(dat) >= 8:
+        if addr in SPEED_CHECK_PT_ADDRS:
+          saw_speed = True
+        if addr in GAS_CHECK_PT_ADDRS:
+          saw_gas = True
+        if saw_speed and saw_gas:
+          return True
   return False
 
 
@@ -256,6 +264,8 @@ class CarInterface(CarInterfaceBase):
   CarState = CarState
   CarController = CarController
   RadarInterface = RadarInterface
+  CS: CarState
+  CC: CarController
 
   DRIVABLE_GEARS = (structs.CarState.GearShifter.eco, structs.CarState.GearShifter.sport,
                     structs.CarState.GearShifter.manumatic)
@@ -557,7 +567,7 @@ class CarInterface(CarInterfaceBase):
     )
 
     if not is_reenable:
-      # 1. Parked safety gate: drain/poll multi-bus packets until pt_bus speed/gas frame is checked
+      # 1. Parked safety gate: drain/poll multi-bus packets until BOTH pt_bus speed and gas frames are checked
       collected_packets = []
       batch = _safe_can_recv(can_recv, wait_for_one=False)
       if batch:
@@ -565,13 +575,17 @@ class CarInterface(CarInterfaceBase):
 
       empty_polls = 0
       poll_deadline = time.monotonic() + 0.05
-      for _ in range(10):
+      for _ in range(16):
         if _packets_indicate_motion_or_gas(collected_packets, pt_bus):
           break
-        if _packets_have_pt_motion_source(collected_packets, pt_bus):
-          extra = _safe_can_recv(can_recv, wait_for_one=False)
-          if extra:
+        if _packets_have_pt_speed_and_gas(collected_packets, pt_bus):
+          for _ in range(16):
+            extra = _safe_can_recv(can_recv, wait_for_one=False)
+            if not extra:
+              break
             collected_packets.extend(extra)
+            if _packets_indicate_motion_or_gas(extra, pt_bus):
+              break
           break
         polled = _safe_can_recv(can_recv, wait_for_one=True)
         if polled:
@@ -686,14 +700,21 @@ class CarInterface(CarInterfaceBase):
         (self.CS._pcm_can_valid_seen and not ret.canValid)
         or ret.canTimeout
         or ret.accFaulted
-        or (self.CS._pcm_can_valid_seen and (not ret.cruiseState.enabled or not ret.cruiseState.available))
       ):
         self.CS.pcm_controls_allowed = False
+        self.CS._op_disengaged_latch = True
+        self.CS.panda_op_controls_allowed = False
+      elif self.CS._pcm_can_valid_seen and (not ret.cruiseState.enabled or not ret.cruiseState.available):
+        self.CS.pcm_controls_allowed = False
+      if self.CS._pcm_can_valid_seen and not ret.cruiseState.available:
+        self.CS._op_disengaged_latch = True
+        self.CS.panda_op_controls_allowed = False
       if (
         (self.CS._pcm_can_valid_seen and not ret.canValid)
         or ret.canTimeout
         or (self.CS._pcm_can_valid_seen and not ret.cruiseState.available)
         or ret.vEgoRaw <= 0
+        or self.CS.uds_radar_reawakened
       ):
         self.CS.panda_alka_allowed = False
 
