@@ -798,3 +798,332 @@ msgstr[1] "{} 分鐘前"
 msgid "✓ SUBSCRIBED"
 msgstr "✓ 已訂閱"
 
+#: openpilot/selfdrive/ui/layouts/settings/settings.py
+msgid "Audi Q3"
+msgstr "Audi Q3"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Audi Q3 / Harness & Full-Auto Settings"
+msgstr "Audi Q3 / 線束與全自動設定"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "0: AUTO (Auto-Detect)"
+msgstr "0: AUTO（自動偵測）"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "1: J533_RADAR_BUS2 (Tier 1 Native E2E)"
+msgstr "1: J533_RADAR_BUS2（Tier 1 原生 E2E 雷達 Bus 2）"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "2: DUALTAP_RADAR_BUS1 (Tier 1 Radar Bus 1)"
+msgstr "2: DUALTAP_RADAR_BUS1（Tier 1 雙分接雷達 Bus 1）"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "3: CAMERA_UDS_DISABLE (Tier 2 UDS Radar Silence)"
+msgstr "3: CAMERA_UDS_DISABLE（Tier 2 鏡頭 + UDS 雷達靜默）"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "4: CAMERA_STOCK_ACC_SMART_SPEED (Tier 3 Stock ACC)"
+msgstr "4: CAMERA_STOCK_ACC_SMART_SPEED（Tier 3 原廠 ACC + 智慧過彎）"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "5: RADARLESS_FORCE_OP_LONG (Tier 1 Radarless E2E)"
+msgstr "5: RADARLESS_FORCE_OP_LONG（Tier 1 無雷達強制 E2E 縱向）"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "AUTO"
+msgstr "自動偵測"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "J533 Bus 2"
+msgstr "J533 Bus 2"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "DualTap Bus 1"
+msgstr "雙分接 Bus 1"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Camera UDS"
+msgstr "鏡頭 UDS 靜默"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Stock ACC"
+msgstr "原廠 ACC"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Radarless"
+msgstr "無雷達模式"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Auto-Detect"
+msgstr "自動偵測"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "2024 Audi Q3 MQB (AUDI_Q3_MK2)"
+msgstr "2024 Audi Q3 MQB（AUDI_Q3_MK2）"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Custom Harness Mode"
+msgstr "客製化線束模式"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Select Custom Harness Mode"
+msgstr "選擇客製化線束模式"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Select how your custom MQB harness routes CAN buses and radar. AUTO automatically classifies T1-T5 / T_RADARLESS after the panda relay opens. Changing this setting will restart openpilot if the car is powered on."
+msgstr "選擇客製化 MQB 線束的 CAN 匯流排與雷達路由方式。AUTO 會在 Panda 繼電器開啟後自動辨識 T1–T5 / T_RADARLESS 拓撲。變更此設定若車輛通電將重啟 openpilot。"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Full-Auto E2E Mode (Red/Green Light Stop & Go)"
+msgstr "全自動 E2E 模式（紅燈自動煞停／綠燈自動起步）"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Full End-to-End (E2E) longitudinal driving with automatic red-light braking, standstill hold, and green-light launch."
+msgstr "啟用全自動端對端（E2E）縱向控制，支援紅燈自動煞停、靜止保持（HMS）與綠燈自動起步。"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Vision Curve Speed Control"
+msgstr "視覺過彎自動減速"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Automatically slow down before curves based on vision path curvature and road roll."
+msgstr "依據視覺路徑曲率與路面傾角，於入彎前提前平順自動減速。"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "SUV Curve Deceleration Profile"
+msgstr "SUV 過彎減速風格"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Lateral acceleration limit for SUV Vision Turn Speed Control: Comfort SUV (1.85 m/s²), Standard (2.20 m/s²), or Sport (2.60 m/s²)."
+msgstr "設定 Audi Q3 SUV 過彎自動減速的橫向加速度上限：舒適 SUV（1.85 m/s²）、標準（2.20 m/s²）或運動（2.60 m/s²）。"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Comfort 1.85"
+msgstr "舒適 SUV 1.85"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Standard 2.20"
+msgstr "標準 2.20"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Sport 2.60"
+msgstr "運動 2.60"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Proactive Longitudinal Preview"
+msgstr "縱向預判減速靈敏度（切入與遠距紅燈）"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Proactive cut-in anticipation and early smooth red-light / stationary queue deceleration sensitivity: Early Comfort (125m), Standard (100m), or Sport (80m)."
+msgstr "調整旁車切入預判減速與遠距紅燈／靜止車流提早線性煞停的預判距離：提早舒適（125 公尺）、標準（100 公尺）或運動（80 公尺）。"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Early Comfort"
+msgstr "提早舒適預判"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Sport"
+msgstr "運動"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Always-On Lateral (ALKA / MADS)"
+msgstr "全時車道維持（ALKA / MADS）"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Keep lane centering active (ALKA / MADS) whenever ACC main is on, even after pressing the brake or canceling cruise. Immediately disengages on stalk main-off, reverse, door open, or seatbelt unlatched."
+msgstr "只要 ACC 主開關開啟，即使踩下煞車或取消巡航仍持續維持車道置中輔助（ALKA / MADS）。關閉撥桿主開關、排入倒車檔、開車門或解開安全帶時立即解除。"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Audi Q3 Lateral Torque Controller"
+msgstr "Audi Q3 扭力橫向控制"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Use measured 2024 Audi Q3 MQB lateral torque controller (LatControlTorque) for smoother steering. Disable to fall back to legacy PID control."
+msgstr "使用 2024 Audi Q3 MQB 實測參數之橫向扭力控制器（LatControlTorque），提供更平順的轉向手感；關閉則退回傳統 PID 控制。"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "T1 Parked UDS Radar Silence (Experimental)"
+msgstr "T1 駐車 UDS 雷達靜默（實驗性）"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Experimental Tier 2 option for T1 camera-only harnesses: sends parked UDS 0x757->0x7C1 silence to J428 radar and spoofs ACC_10/ACC_15. WARNING: Disables factory radar AEB while active; safely falls back to Tier 3 if 0x122 remains live."
+msgstr "專為 T1 鏡頭線束設計的 Tier 2 實驗選項：於駐車時透過 UDS 0x757->0x7C1 靜默原廠 J428 雷達並模擬 ACC_10/ACC_15。警告：啟用期間原廠雷達硬體 AEB 將停用；若 0x122 仍在線將自動安全降級至 Tier 3。"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Turn-by-Turn Navigation Assist"
+msgstr "Turn-by-Turn 導航輔助（匝道與轉彎）"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Turn-by-Turn navigation assistance: slows ahead of highway exit ramps and urban turns, with SWA_01 blind-spot gating and MQB 3.00 Nm EPS sharp-turn advisory."
+msgstr "啟用 Turn-by-Turn 導航輔助：提前針對高速公路匝道出口與市區轉彎規劃減速，整合 SWA_01 盲點防撞鎖與 MQB EPS 3.00 Nm 急彎協助轉向提醒。"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Highway Auto Overtake"
+msgstr "高速公路自動超車"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Automatically overtake slow lead vehicles on highways (>= 75 km/h) after a 1.5s countdown. Strictly blocked whenever SWA_01 blind-spot monitor or vision detects an unsafe adjacent lane."
+msgstr "高速公路巡航（>= 75 km/h）遇慢速前車時，經 1.5 秒倒數後自動變道超車。若 SWA_01 盲點偵測有車或視覺判斷相鄰車道不安全，立即強制阻擋。"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Nudgeless Auto Lane Change"
+msgstr "打方向燈免推方向盤自動變道"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Initiate automatic lane change 0.8s after activating a turn signal (>= 45 km/h) without nudging the steering wheel. Protected by SWA_01 blind-spot and vision lane clearance checks."
+msgstr "車速 >= 45 km/h 時撥動方向燈後 0.8 秒自動執行變換車道，無需輕推方向盤；全程受 SWA_01 盲點與視覺車道淨空檢查保護。"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Force Car Recognition"
+msgstr "強制車款辨識"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Select Car Fingerprint"
+msgstr "選擇強制辨識車款"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Force car fingerprint recognition (AUDI_Q3_MK2) if custom harness or ECU firmware versions cause fingerprint mismatch."
+msgstr "若客製化線束或 ECU 韌體版本造成指紋辨識失敗，可強制指定為 2024 Audi Q3（AUDI_Q3_MK2）。"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "None"
+msgstr "無"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "PENDING"
+msgstr "等待偵測"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "INVALID"
+msgstr "資料異常"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Topology"
+msgstr "線束拓撲"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Topology: Waiting for post-relay CAN scan"
+msgstr "線束拓撲：等待繼電器開啟後 CAN 匯流排掃描"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Topology: Invalid diagnostic data"
+msgstr "線束拓撲：診斷資料格式異常"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "OP Long"
+msgstr "openpilot 縱向"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "UDS Radar Silence"
+msgstr "UDS 雷達靜默"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "OP Long: Pending  |  UDS Radar Silence: No"
+msgstr "openpilot 縱向：等待偵測  |  UDS 雷達靜默：未啟用"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "OP Long: Unknown  |  UDS Radar Silence: Unknown"
+msgstr "openpilot 縱向：未知  |  UDS 雷達靜默：未知"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Start the vehicle (ignition ON) or run diagnose_audi_q3_harness.py to populate live custom harness topology diagnostics."
+msgstr "請開啟車輛電源（點火 ON）或執行 diagnose_audi_q3_harness.py，以顯示即時客製化線束與雷達拓撲診斷。"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Stored AudiQ3DetectedTopology JSON is malformed; openpilot will refresh it automatically on the next post-relay CAN scan."
+msgstr "已儲存的 AudiQ3DetectedTopology 診斷 JSON 格式有誤；openpilot 將於下次繼電器開啟後的 CAN 掃描自動重新整理。"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Tier 1 (Native E2E)"
+msgstr "Tier 1（原生 E2E 縱向）"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Tier 2 (UDS E2E)"
+msgstr "Tier 2（UDS 靜默 E2E）"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Tier 3 (Stock ACC)"
+msgstr "Tier 3（原廠 ACC 智慧輔助）"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Enabled"
+msgstr "已開啟"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Silenced"
+msgstr "已靜默"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Inactive"
+msgstr "未啟用"
+
+#: openpilot/selfdrive/ui/layouts/settings/audi_q3.py
+msgid "Live post-relay topology detected."
+msgstr "已完成繼電器後即時線束拓撲偵測。"
+
+#: openpilot/selfdrive/ui/onroad/audi_q3_hud.py
+msgid "Turn-by-Turn Nav"
+msgstr "導航輔助"
+
+#: openpilot/selfdrive/ui/onroad/audi_q3_hud.py
+msgid "Target"
+msgstr "目標車速"
+
+#: openpilot/selfdrive/ui/onroad/audi_q3_hud.py
+msgid "Blindspot Blocked"
+msgstr "盲點有車・暫緩變道"
+
+#: openpilot/selfdrive/ui/onroad/audi_q3_hud.py
+msgid "Blindspot Warning — Overtake Blocked"
+msgstr "盲點有車・暫緩超車"
+
+#: openpilot/selfdrive/ui/onroad/audi_q3_hud.py
+msgid "Adjacent Lane Unsafe — Overtake Blocked"
+msgstr "車道不安全・暫緩超車"
+
+#: openpilot/selfdrive/ui/onroad/audi_q3_hud.py
+msgid "Auto Overtake Countdown"
+msgstr "自動超車倒數"
+
+#: openpilot/selfdrive/ui/onroad/audi_q3_hud.py
+msgid "Auto Overtake / Lane Change Active"
+msgstr "自動超車／自動變道中"
+
+#: openpilot/selfdrive/ui/onroad/audi_q3_hud.py
+msgid "Blindspot Occupied"
+msgstr "盲點有車警示"
+
+#: openpilot/selfdrive/ui/onroad/audi_q3_hud.py
+msgid "Left"
+msgstr "左側"
+
+#: openpilot/selfdrive/ui/onroad/audi_q3_hud.py
+msgid "Right"
+msgstr "右側"
+
+#: openpilot/selfdrive/ui/onroad/audi_q3_hud.py
+msgid "Cut-in Anticipation Decel"
+msgstr "切入預判減速"
+
+#: openpilot/selfdrive/ui/onroad/audi_q3_hud.py
+msgid "Early Red-Light Deceleration"
+msgstr "遠距紅燈提早減速"
+
+#: openpilot/selfdrive/ui/onroad/audi_q3_hud.py
+msgid "Proactive Throttle Hold"
+msgstr "切入預判收油保持"
+
+#: openpilot/selfdrive/ui/onroad/audi_q3_hud.py
+msgid "Preview: Early Comfort"
+msgstr "預判減速：提早舒適"
+
+#: openpilot/selfdrive/ui/onroad/audi_q3_hud.py
+msgid "Preview: Standard"
+msgstr "預判減速：標準"
+
+#: openpilot/selfdrive/ui/onroad/audi_q3_hud.py
+msgid "Preview: Sport"
+msgstr "預判減速：運動"
+
+

@@ -2,6 +2,7 @@ import raylib_nb as rl
 from dataclasses import dataclass, field
 from enum import IntEnum
 from collections.abc import Callable
+from openpilot.selfdrive.ui.layouts.settings.audi_q3 import AudiQ3Layout
 from openpilot.selfdrive.ui.layouts.settings.developer import DeveloperLayout
 from openpilot.selfdrive.ui.layouts.settings.device import DeviceLayout
 from openpilot.selfdrive.ui.layouts.settings.firehose import FirehoseLayout
@@ -18,7 +19,7 @@ from openpilot.system.ui.widgets.network import NetworkUI
 SIDEBAR_WIDTH = 500
 CLOSE_BTN_SIZE = 200
 CLOSE_ICON_SIZE = 70
-NAV_BTN_HEIGHT = 110
+NAV_BTN_HEIGHT = 100
 PANEL_MARGIN = 50
 
 # Colors
@@ -34,9 +35,10 @@ class PanelType(IntEnum):
   DEVICE = 0
   NETWORK = 1
   TOGGLES = 2
-  SOFTWARE = 3
-  FIREHOSE = 4
-  DEVELOPER = 5
+  AUDI_Q3 = 3
+  SOFTWARE = 4
+  FIREHOSE = 5
+  DEVELOPER = 6
 
 
 @dataclass
@@ -59,6 +61,7 @@ class SettingsLayout(Widget):
       PanelType.DEVICE: PanelInfo(tr_noop("Device"), DeviceLayout()),
       PanelType.NETWORK: PanelInfo(tr_noop("Network"), NetworkUI(wifi_manager)),
       PanelType.TOGGLES: PanelInfo(tr_noop("Toggles"), TogglesLayout()),
+      PanelType.AUDI_Q3: PanelInfo(tr_noop("Audi Q3"), AudiQ3Layout()),
       PanelType.SOFTWARE: PanelInfo(tr_noop("Software"), SoftwareLayout()),
       PanelType.FIREHOSE: PanelInfo(tr_noop("Firehose"), FirehoseLayout()),
       PanelType.DEVELOPER: PanelInfo(tr_noop("Developer"), DeveloperLayout()),
