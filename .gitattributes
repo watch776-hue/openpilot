@@ -14,3 +14,6 @@ openpilot/selfdrive/modeld/models/big_*_tinygrad.pkl filter=lfs diff=lfs merge=l
 
 openpilot/selfdrive/car/tests/test_models_segs.txt filter=lfs diff=lfs merge=lfs -text
 openpilot/common/hardware/comma/updater filter=lfs diff=lfs merge=lfs -text
+
+# Inline custom Traditional Chinese UI font directly in Git (not commaai HF LFS)
+openpilot/selfdrive/assets/fonts/NotoSansCJKtc-Regular.otf -filter -diff -merge binary

@@ -664,6 +664,10 @@ class GuiApplication:
     if language not in self._fallback_fonts:
       chars = set(map(chr, range(32, 127))) | set(EXTRA_FONT_CHARS)
       chars.update(TRANSLATIONS_DIR.joinpath(f"app_{language}.po").read_text(encoding="utf-8"))
+      if language == "zh-CHT":
+        chars.update(
+          "±·×←↑→↓↖↗≤≥『』【】七三九二五交京亮仁低來信個備光兩八六剩北十千及反台和善嘉四因國園圓土地城基堤場堵塞壢士外孝宜尚屏山峽巷幅店建弄彰復德忠快恢愛態慶承投抖拉放故敦文斯日是東松林果架栗桃構樓樹橋權歌歸段民水永汐江河注洲淡港湖滑演物狀獨環百直省瞬禁福穩突竹算管約納結絡緊緣縮繁羅義羽臨興花苗莊華萬蓮蘆蘭街衝西試證議走越足跳近迴送遙邏釋野閘陣隆隔障隧雄集雲零頂飽餘鶯黃踩！"
+        )
       codepoints = sorted(map(ord, chars))
       with as_file(FONT_DIR) as fspath:
         font = rl.load_font_ex((fspath / NOTO_FONTS[language]).as_posix(), 48,

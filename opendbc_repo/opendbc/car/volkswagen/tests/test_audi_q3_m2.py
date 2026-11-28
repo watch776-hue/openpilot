@@ -2052,6 +2052,46 @@ class TestAudiQ3LargeTurnEpsAntiFault(unittest.TestCase):
       t_ns += int(DT_CTRL * 1e9)
     self.assertEqual(ci_no_alka.CC.apply_torque_last, 0)
 
+  def test_cross_verify_auto_mode_persisted_t2_and_pt_collision_guard(self) -> None:
+    import json
+    import tempfile
+    from pathlib import Path
+
+    # Pre-relay fingerprint where closed relay leaks 0x122 onto Bus 0 as well as Bus 2
+    fp_leaked = {
+      0: {addr: 8 for addr in (0x086, 0x09F, 0x0AD, 0x0B2, 0x0FD, 0x106, 0x117, 0x120, 0x121, 0x122, 0x12B, 0x30B, 0x3BE)},
+      1: {},
+      2: {addr: 8 for addr in (0x117, 0x122, 0x126, 0x12E, 0x30C, 0x30F, 0x397)},
+    }
+    with tempfile.TemporaryDirectory() as tmpdir:
+      params_d = Path(tmpdir) / "d"
+      params_d.mkdir(parents=True, exist_ok=True)
+      with patch.dict(os.environ, {"PARAMS_ROOT": tmpdir, "OPENPILOT_PREFIX": "d", "AUDI_Q3_HARNESS_MODE": "0"}):
+        # First ignition (no persisted topology yet): safely defaults to Tier 3 Stock ACC
+        cp_first = CarInterface.get_params(CAR.AUDI_Q3_MK2, fp_leaked, [], alpha_long=True, is_release=True, docs=False)
+        self.assertFalse(cp_first.openpilotLongitudinalControl)
+
+        # After post-relay AudiQ3TopologyProbe persists T2 (Tier 1), next ignition in AUTO promotes to Tier 1 OP Long!
+        (params_d / "AudiQ3DetectedTopology").write_text(
+          json.dumps({"topology_id": "T2", "longitudinal_tier": 1, "uds_radar_silenced": False}),
+          encoding="utf-8",
+        )
+        cp_next = CarInterface.get_params(CAR.AUDI_Q3_MK2, fp_leaked, [], alpha_long=True, is_release=True, docs=False)
+        self.assertTrue(cp_next.openpilotLongitudinalControl)
+        self.assertTrue(cp_next.flags & VolkswagenFlags.RADAR_ISOLATED)
+
+    # Failsafe: if hardware was swapped back to T1 so live 0x122 keeps arriving on pt_bus (Bus 0),
+    # CarState must disarm OP Long after sustained frames to prevent CAN bus TX collision!
+    ci = CarInterface(cp_next)
+    plant_t1 = MQBCanPlant(pt_bus=0, cam_bus=2, radar_bus=0)
+    t_ns = 10_000_000
+    for _ in range(20):
+      rx = plant_t1.step_frames(v_kph=50.0, tsk_status=3)
+      cs = ci.update([(t_ns, rx)])
+      t_ns += int(DT_CTRL * 1e9)
+    self.assertTrue(ci.CS.uds_radar_reawakened)
+    self.assertTrue(cs.accFaulted)
+
 
 if __name__ == "__main__":
   unittest.main()

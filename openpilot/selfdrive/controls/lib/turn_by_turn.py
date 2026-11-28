@@ -120,6 +120,60 @@ def parse_maneuver(maneuver: Mapping[str, Any] | str | bytes | None) -> dict[str
   }
 
 
+def maneuver_from_nav_instruction(nav_instruction: Any) -> dict[str, Any] | None:
+  """Convert a cereal log.NavInstruction (from openpilot navd.py) into a normalized maneuver dict."""
+  if nav_instruction is None:
+    return None
+  raw_type = str(getattr(nav_instruction, "maneuverType", "") or "").strip().lower()
+  raw_mod = str(getattr(nav_instruction, "maneuverModifier", "") or "").strip().lower()
+  dist = _f(getattr(nav_instruction, "maneuverDistance", math.nan), math.nan)
+  if math.isnan(dist):
+    return None
+  if not raw_type and not raw_mod:
+    return None
+
+  has_left = "left" in raw_mod
+  has_right = "right" in raw_mod
+
+  if raw_type in ("off ramp", "on ramp", "fork"):
+    if has_left:
+      m_type = "exit_left"
+    elif has_right:
+      m_type = "exit_right"
+    else:
+      m_type = "straight"
+  elif raw_type in ("turn", "end of road", "roundabout", "rotary", "exit roundabout", "exit rotary", "new name"):
+    if has_left:
+      m_type = "turn_left"
+    elif has_right:
+      m_type = "turn_right"
+    else:
+      m_type = "straight"
+  elif raw_type in ("merge", "continue"):
+    if has_left:
+      m_type = "lane_change_left"
+    elif has_right:
+      m_type = "lane_change_right"
+    else:
+      m_type = "straight"
+  elif raw_type in ("arrive", "depart", "notification"):
+    m_type = "straight"
+  elif has_left:
+    m_type = "turn_left"
+  elif has_right:
+    m_type = "turn_right"
+  else:
+    m_type = "straight"
+
+  road_name = str(getattr(nav_instruction, "maneuverPrimaryText", "") or "").strip()
+  return {
+    "maneuver_type": m_type,
+    "distance_m": float(dist),
+    "target_speed_mps": None,
+    "road_name": road_name,
+  }
+
+
 def _maneuver_speed(m: Mapping[str, Any]) -> float | None:
   m_type = m["maneuver_type"]
   if m["target_speed_mps"] is not None:

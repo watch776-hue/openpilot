@@ -10,11 +10,13 @@ import raylib_nb as rl
 from openpilot.common.constants import CV
 from openpilot.common.params import Params
 from openpilot.selfdrive.controls.lib.auto_overtake import AutoOvertakeController, OvertakePlanResult
-from openpilot.selfdrive.controls.lib.proactive_longitudinal import ProactiveAccelResult
+from openpilot.selfdrive.controls.lib.longitudinal_planner import extract_adjacent_targets, extract_stop_distance
+from openpilot.selfdrive.controls.lib.proactive_longitudinal import ProactiveAccelResult, ProactiveLongitudinalController
 from openpilot.selfdrive.controls.lib.turn_by_turn import (
   MQB_EPS_TORQUE_LIMIT_NM,
   NavPlanResult,
   compute_nav_plan,
+  maneuver_from_nav_instruction,
   parse_maneuver,
 )
 from openpilot.selfdrive.ui.ui_state import ui_state
@@ -36,8 +38,8 @@ TEXT_LIGHT = rl.Color(220, 228, 236, 255)
 _MANEUVER_ARROWS = {
   "exit_right": "↗",
   "exit_left": "↖",
-  "turn_right": "↱",
-  "turn_left": "↰",
+  "turn_right": "→",
+  "turn_left": "←",
   "lane_change_right": "→",
   "lane_change_left": "←",
   "straight": "↑",
@@ -74,8 +76,31 @@ def _safe_param_int(params: Params | None, key: str, default: int) -> int:
     return default
 
 
+def _draw_fitted_text(font: rl.Font, text: str, x: float, y: float, font_size: float, max_width: float, color: rl.Color) -> None:
+  """Draw text scaled down slightly or wrapped/truncated cleanly so it never overflows the card border."""
+  if not text or max_width <= 20:
+    return
+  size = font_size
+  measured = measure_text_cached(font, text, size)
+  if measured.x > max_width and size > 18:
+    scale = max(18.0 / size, max_width / max(measured.x, 1.0))
+    size = max(18.0, size * scale)
+    measured = measure_text_cached(font, text, size)
+  render_text = text
+  if measured.x > max_width:
+    lo, hi = 1, len(text)
+    while lo < hi:
+      mid = (lo + hi + 1) // 2
+      if measure_text_cached(font, text[:mid] + "…", size).x <= max_width:
+        lo = mid
+      else:
+        hi = mid - 1
+    render_text = text[:max(lo, 1)] + "…"
+  rl.draw_text_ex(font, render_text, rl.Vector2(x, y), size, 0, color)
+
+
 class TurnByTurnHudCard(Widget):
-  """F18 Turn-by-Turn Navigation HUD card (reads NavManeuverJson / TurnByTurnEnabled or explicit plan)."""
+  """F18 Turn-by-Turn Navigation HUD card (reads NavManeuverJson / live navInstruction or explicit plan)."""
 
   def __init__(self, params: Params | None = None):
     super().__init__()
@@ -116,6 +141,7 @@ class TurnByTurnHudCard(Widget):
     v_ego: float = 0.0,
     left_blindspot: bool = False,
     right_blindspot: bool = False,
+    live_nav_instruction: Any = None,
   ) -> NavPlanResult | None:
     if not _safe_param_bool(self._params, "TurnByTurnEnabled", True):
       self.maneuver = None
@@ -126,6 +152,8 @@ class TurnByTurnHudCard(Widget):
     except Exception:
       raw = ""
     self.maneuver = parse_maneuver(raw)
+    if self.maneuver is None and live_nav_instruction is not None:
+      self.maneuver = maneuver_from_nav_instruction(live_nav_instruction)
     if self.maneuver is None:
       self.nav_plan = None
       return None
@@ -143,15 +171,23 @@ class TurnByTurnHudCard(Widget):
     v_ego = 0.0
     left_bsm = False
     right_bsm = False
+    live_nav = None
     try:
       if ui_state.received_since_started("carState"):
         cs = ui_state.sm["carState"]
         v_ego = float(cs.vEgo)
         left_bsm = bool(cs.leftBlindspot)
         right_bsm = bool(cs.rightBlindspot)
+      if ui_state.sm.valid.get("navInstruction", False) and ui_state.sm.alive.get("navInstruction", False):
+        live_nav = ui_state.sm["navInstruction"]
     except Exception:
       pass
-    self.refresh_from_params(v_ego=v_ego, left_blindspot=left_bsm, right_blindspot=right_bsm)
+    self.refresh_from_params(
+      v_ego=v_ego,
+      left_blindspot=left_bsm,
+      right_blindspot=right_bsm,
+      live_nav_instruction=live_nav,
+    )
 
   def _render(self, rect: rl.Rectangle) -> None:
     if self.nav_plan is None or not self.nav_plan.hud_text_zh_tw:
@@ -170,14 +206,15 @@ class TurnByTurnHudCard(Widget):
 
     x = rect.x + 22
     y = rect.y + 18
+    max_w = max(rect.width - 44.0, 120.0)
 
     header = f"{arrow}  {tr('Turn-by-Turn Nav')}"
     if dist_m >= 1.0:
       header += f" · {dist_m:.0f} m"
-    rl.draw_text_ex(self._font_bold, header, rl.Vector2(x, y), 34, 0, accent)
+    _draw_fitted_text(self._font_bold, header, x, y, 34, max_w, accent)
 
     y += 46
-    rl.draw_text_ex(self._font_medium, self.nav_plan.hud_text_zh_tw, rl.Vector2(x, y), 28, 0, TEXT_WHITE)
+    _draw_fitted_text(self._font_medium, self.nav_plan.hud_text_zh_tw, x, y, 28, max_w, TEXT_WHITE)
 
     y += 42
     sub_parts = []
@@ -191,7 +228,7 @@ class TurnByTurnHudCard(Widget):
       sub_parts.append(f"EPS ≤ {MQB_EPS_TORQUE_LIMIT_NM:.2f} Nm")
 
     if sub_parts:
-      rl.draw_text_ex(self._font_normal, "  |  ".join(sub_parts), rl.Vector2(x, y), 24, 0, TEXT_LIGHT)
+      _draw_fitted_text(self._font_normal, "  |  ".join(sub_parts), x, y, 24, max_w, TEXT_LIGHT)
 
 
 class AutoOvertakeHudIndicator(Widget):
@@ -208,6 +245,7 @@ class AutoOvertakeHudIndicator(Widget):
     self.overtake_result: OvertakePlanResult | None = None
     self.left_blindspot = False
     self.right_blindspot = False
+    self._last_update_t: float | None = None
 
   def set_overtake_result(
     self,
@@ -227,6 +265,10 @@ class AutoOvertakeHudIndicator(Widget):
   def _update_state(self) -> None:
     if self._override_active:
       return
+    now = time.monotonic()
+    elapsed = 0.05 if self._last_update_t is None else (now - self._last_update_t)
+    dt = min(elapsed, 0.2) if elapsed >= 0.005 else 0.05
+    self._last_update_t = now
     try:
       if not ui_state.received_since_started("carState"):
         self.overtake_result = None
@@ -246,7 +288,11 @@ class AutoOvertakeHudIndicator(Widget):
         v_lead = float(lead.vLead)
         d_lead = float(lead.dRel)
 
-      model_v2 = ui_state.sm["modelV2"] if ui_state.received_since_started("modelV2") else None
+      model_v2 = (
+        ui_state.sm["modelV2"]
+        if ui_state.sm.seen.get("modelV2", False) and ui_state.received_since_started("modelV2")
+        else None
+      )
       lat_active = bool(ui_state.engaged)
       self.overtake_result = self._controller.update(
         v_ego=float(cs.vEgo),
@@ -262,6 +308,7 @@ class AutoOvertakeHudIndicator(Widget):
         steering_pressed=bool(cs.steeringPressed),
         brake_pressed=bool(cs.brakePressed),
         model_v2=model_v2,
+        dt=dt,
       )
     except Exception:
       pass
@@ -298,9 +345,10 @@ class AutoOvertakeHudIndicator(Widget):
 
     x = rect.x + 20
     y = rect.y + 14
-    rl.draw_text_ex(self._font_bold, title, rl.Vector2(x, y), 30, 0, accent)
+    max_w = max(rect.width - 40.0, 100.0)
+    _draw_fitted_text(self._font_bold, title, x, y, 30, max_w, accent)
     if subtitle:
-      rl.draw_text_ex(self._font_normal, subtitle, rl.Vector2(x, y + 38), 24, 0, TEXT_WHITE)
+      _draw_fitted_text(self._font_normal, subtitle, x, y + 38, 24, max_w, TEXT_WHITE)
 
 
 class ProactiveLongitudinalHudIndicator(Widget):
@@ -309,6 +357,8 @@ class ProactiveLongitudinalHudIndicator(Widget):
   def __init__(self, params: Params | None = None):
     super().__init__()
     self._params = params or Params()
+    self._controller = ProactiveLongitudinalController(dt=0.05, params=self._params)
+    self._lead_y_hist: dict[str, tuple[float, float]] = {}
     self._font_bold = gui_app.font(FontWeight.BOLD)
     self._font_normal = gui_app.font(FontWeight.NORMAL)
 
@@ -316,6 +366,7 @@ class ProactiveLongitudinalHudIndicator(Widget):
     self.proactive_result: ProactiveAccelResult | None = None
     self._preview_profile: int = _safe_param_int(self._params, "AudiQ3LongitudinalPreview", 0)
     self._last_param_check = 0.0
+    self._last_update_t: float | None = None
 
   def set_proactive_result(self, result: ProactiveAccelResult | None, preview_profile: int | None = None) -> None:
     self._override_active = True
@@ -330,9 +381,44 @@ class ProactiveLongitudinalHudIndicator(Widget):
     if self._override_active:
       return
     now = time.monotonic()
+    elapsed = 0.05 if self._last_update_t is None else (now - self._last_update_t)
+    dt = min(elapsed, 0.2) if elapsed >= 0.005 else 0.05
+    self._last_update_t = now
     if now - self._last_param_check >= 0.5:
       self._last_param_check = now
       self._preview_profile = _safe_param_int(self._params, "AudiQ3LongitudinalPreview", 0)
+
+    try:
+      if not ui_state.received_since_started("carState") or not ui_state.has_longitudinal_control:
+        self.proactive_result = None
+        self._lead_y_hist.clear()
+        return
+      cs = ui_state.sm["carState"]
+      v_ego = float(cs.vEgo)
+      model_v2 = (
+        ui_state.sm["modelV2"]
+        if ui_state.sm.seen.get("modelV2", False) and ui_state.received_since_started("modelV2")
+        else None
+      )
+      radar_state = (
+        ui_state.sm["radarState"]
+        if ui_state.sm.seen.get("radarState", False) and ui_state.received_since_started("radarState")
+        else None
+      )
+      exp_mode = _safe_param_bool(self._params, "ExperimentalMode", True)
+      adj = extract_adjacent_targets(model_v2, radar_state, v_ego, lead_y_hist=self._lead_y_hist, dt=max(dt, 0.02))
+      stop_m = extract_stop_distance(model_v2, radar_state, v_ego, exp_mode)
+      res = self._controller.update(
+        v_ego=v_ego,
+        a_desired=float(cs.aEgo),
+        adjacent_targets=adj,
+        stop_distance_m=stop_m,
+        preview_profile=self._preview_profile,
+        dt=dt,
+      )
+      self.proactive_result = res if (res.cut_in_detected or res.early_stop_active or bool(res.reason_zh_tw)) else None
+    except Exception:
+      pass
 
   def active_banner(self) -> tuple[str, str, rl.Color] | None:
     res = self.proactive_result
@@ -368,8 +454,9 @@ class ProactiveLongitudinalHudIndicator(Widget):
     rl.draw_rectangle_rounded_lines_ex(rect, 0.2, 12, 4, accent)
     x = rect.x + 20
     y = rect.y + 14
-    rl.draw_text_ex(self._font_bold, title, rl.Vector2(x, y), 30, 0, accent)
-    rl.draw_text_ex(self._font_normal, subtitle, rl.Vector2(x, y + 38), 24, 0, TEXT_WHITE)
+    max_w = max(rect.width - 40.0, 100.0)
+    _draw_fitted_text(self._font_bold, title, x, y, 30, max_w, accent)
+    _draw_fitted_text(self._font_normal, subtitle, x, y + 38, 24, max_w, TEXT_WHITE)
 
 
 class AudiQ3OnroadHud(Widget):

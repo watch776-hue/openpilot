@@ -172,6 +172,26 @@ def _resolve_uds_silenced_hint(default: bool, docs: bool = False) -> bool:
   return default
 
 
+def _resolve_persisted_topology_hint(docs: bool = False) -> str | None:
+  """Return a persisted post-relay Tier 1 topology_id ('T2','T3','T4','T5') saved by AudiQ3TopologyProbe."""
+  if docs:
+    return None
+  raw_topo = _read_param_raw("AudiQ3DetectedTopology")
+  if not raw_topo:
+    return None
+  try:
+    parsed = json.loads(raw_topo)
+  except Exception:
+    return None
+  if not isinstance(parsed, dict):
+    return None
+  topo_id = parsed.get("topology_id")
+  tier = parsed.get("longitudinal_tier")
+  if topo_id in ("T2", "T3", "T4", "T5") and tier == 1:
+    return str(topo_id)
+  return None
+
+
 def _downgrade_cp_to_tier3(CP: structs.CarParams) -> None:
   try:
     CP.openpilotLongitudinalControl = False
@@ -281,6 +301,7 @@ class CarInterface(CarInterfaceBase):
     q3_topology = None
     q3_harness_mode = int(AudiQ3HarnessMode.AUTO)
     q3_uds_opt_in = False
+    persisted_tier1_promoted = False
 
     if ret.flags & VolkswagenFlags.PQ:
       # Set global PQ35/PQ46/NMS parameters
@@ -384,6 +405,45 @@ class CarInterface(CarInterfaceBase):
           uds_opt_in=q3_uds_opt_in,
           uds_radar_silenced=q3_uds_silenced,
         )
+        # During pre-relay fingerprinting, Bus 0 and Bus 2 are physically shorted through the closed
+        # Panda relay so 0x122 from an isolated T2/T4/T3/T5 harness leaks onto Bus 0. Honor the
+        # post-relay Tier 1 topology persisted by AudiQ3TopologyProbe on the previous drive so AUTO
+        # mode unlocks openpilot longitudinal automatically on the next ignition (guarded at runtime
+        # by CarState's sustained pt_bus 0x122 collision check).
+        persisted_tier1_promoted = False
+        if (
+          q3_harness_mode == AudiQ3HarnessMode.AUTO
+          and q3_topology.longitudinal_tier == 3
+          and has_live_mqb_traffic
+          and has_any_radar_markers
+        ):
+          persisted_topo = _resolve_persisted_topology_hint(docs=docs)
+          if persisted_topo in ("T2", "T4"):
+            q3_topology = classify_mqb_harness(
+              local_bus_addrs,
+              harness_mode=int(AudiQ3HarnessMode.J533_RADAR_BUS2),
+              uds_opt_in=q3_uds_opt_in,
+              uds_radar_silenced=False,
+            )
+            persisted_tier1_promoted = True
+          elif persisted_topo == "T3":
+            q3_topology = classify_mqb_harness(
+              local_bus_addrs,
+              harness_mode=int(AudiQ3HarnessMode.DUALTAP_RADAR_BUS1),
+              uds_opt_in=q3_uds_opt_in,
+              uds_radar_silenced=False,
+            )
+            persisted_tier1_promoted = True
+          elif persisted_topo == "T5" and is_swapped:
+            swapped_isolated = {0: sorted(s0), 1: sorted(s1), 2: sorted(s2 - RADAR_MARKERS)}
+            q3_topology = classify_mqb_harness(
+              swapped_isolated,
+              harness_mode=int(AudiQ3HarnessMode.AUTO),
+              uds_opt_in=q3_uds_opt_in,
+              uds_radar_silenced=False,
+            )
+            persisted_tier1_promoted = q3_topology.longitudinal_tier == 1
+
         pt_bus = offset + q3_topology.pt_bus
         cam_bus = offset + q3_topology.cam_bus
 
@@ -486,9 +546,15 @@ class CarInterface(CarInterfaceBase):
         else:
           ret.flags |= VolkswagenFlags.RADAR_ISOLATED.value
 
-        # Enable OP Long by default on isolated/radarless harnesses and manual Tier 1 modes,
-        # while preserving stock-ACC compatibility on pre-relay archived routes when alpha_long=False
-        enable_op_long = bool(alpha_long or (not pt_has_live_radar) or (q3_harness_mode != AudiQ3HarnessMode.AUTO))
+        # Enable OP Long by default on isolated/radarless harnesses, persisted post-relay Tier 1
+        # topologies, and manual Tier 1 modes, while preserving stock-ACC compatibility on
+        # pre-relay archived routes when alpha_long=False
+        enable_op_long = bool(
+          alpha_long
+          or (not pt_has_live_radar)
+          or (q3_harness_mode != AudiQ3HarnessMode.AUTO)
+          or persisted_tier1_promoted
+        )
         if enable_op_long:
           ret.openpilotLongitudinalControl = True
           safety_configs[0].safetyParam |= VolkswagenSafetyFlags.LONG_CONTROL.value

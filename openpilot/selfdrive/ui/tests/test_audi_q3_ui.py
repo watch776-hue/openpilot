@@ -262,6 +262,67 @@ class TestAudiQ3UI(unittest.TestCase):
       ui_state.started = orig_started
       ui_state._started_frame = orig_started_frame
 
+  def test_cross_verify_live_nav_instruction_and_proactive_hud(self) -> None:
+    from openpilot.selfdrive.ui.onroad.audi_q3_hud import ProactiveLongitudinalHudIndicator, TurnByTurnHudCard
+
+    self._params.put("NavManeuverJson", "", block=True)
+    self._params.put_bool("TurnByTurnEnabled", True, block=True)
+    self._params.put_bool("ExperimentalMode", True, block=True)
+
+    orig_sm = ui_state.sm
+    orig_started = ui_state.started
+    orig_started_frame = ui_state._started_frame
+    orig_cp = ui_state.CP
+    orig_has_long = ui_state.has_longitudinal_control
+    try:
+      live_sm = messaging.SubMaster(["carState", "radarState", "selfdriveState", "modelV2", "navInstruction"])
+      cs_msg = messaging.new_message("carState")
+      cs_msg.carState.vEgo = 16.67
+      cs_msg.carState.aEgo = 0.2
+
+      md_msg = messaging.new_message("modelV2")
+      md_msg.modelV2.position.x = [0.0, 20.0, 45.0, 75.0, 95.0]
+      md_msg.modelV2.velocity.x = [16.67, 13.0, 8.0, 2.0, 0.0]
+      md_msg.modelV2.position.t = [0.0, 1.5, 3.5, 6.0, 8.5]
+
+      nav_msg = messaging.new_message("navInstruction", valid=True)
+      nav_msg.navInstruction.maneuverType = "off ramp"
+      nav_msg.navInstruction.maneuverModifier = "right"
+      nav_msg.navInstruction.maneuverDistance = 150.0
+      nav_msg.navInstruction.maneuverPrimaryText = "林口交流道"
+
+      cp_msg = messaging.new_message("carParams")
+      cp_msg.carParams.openpilotLongitudinalControl = True
+
+      ui_state.sm = live_sm
+      ui_state.started = True
+      ui_state._started_frame = -1
+      ui_state.CP = cp_msg.carParams.as_reader()
+      ui_state.has_longitudinal_control = True
+      live_sm.update_msgs(1.0, [cs_msg.as_reader(), md_msg.as_reader(), nav_msg.as_reader()])
+
+      nav_card = TurnByTurnHudCard(params=self._params)
+      nav_card._update_state()
+      self.assertIsNotNone(nav_card.nav_plan)
+      assert nav_card.nav_plan is not None
+      self.assertIn("右側出口", nav_card.nav_plan.hud_text_zh_tw)
+
+      proactive_hud = ProactiveLongitudinalHudIndicator(params=self._params)
+      proactive_hud._update_state()
+      self.assertIsNotNone(proactive_hud.proactive_result)
+      assert proactive_hud.proactive_result is not None
+      self.assertTrue(proactive_hud.proactive_result.early_stop_active)
+      banner = proactive_hud.active_banner()
+      self.assertIsNotNone(banner)
+      assert banner is not None
+      self.assertIn("紅燈", banner[1])
+    finally:
+      ui_state.sm = orig_sm
+      ui_state.started = orig_started
+      ui_state._started_frame = orig_started_frame
+      ui_state.CP = orig_cp
+      ui_state.has_longitudinal_control = orig_has_long
+
 
 if __name__ == "__main__":
   unittest.main()

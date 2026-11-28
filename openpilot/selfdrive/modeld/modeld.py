@@ -67,8 +67,8 @@ def extract_desire_inputs(sm: SubMaster, model_v2: Any, is_rhd: bool) -> dict[st
     v_lead = float(lead.vLead)
     d_lead = float(lead.dRel)
 
-  left_lane_safe = evaluate_vision_lane_clearance(model_v2, "left")
-  right_lane_safe = evaluate_vision_lane_clearance(model_v2, "right")
+  left_lane_safe = False if model_v2 is None else evaluate_vision_lane_clearance(model_v2, "left")
+  right_lane_safe = False if model_v2 is None else evaluate_vision_lane_clearance(model_v2, "right")
 
   return {
     "v_cruise": v_cruise,

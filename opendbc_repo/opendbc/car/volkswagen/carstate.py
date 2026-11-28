@@ -45,6 +45,7 @@ class CarState(CarStateBase):
     self._radar_was_none = self.CAN.radar is None
     self._acc_06_baseline_last_ts = -1
     self._acc_06_baseline_first_seen = 0
+    self._acc_06_pt_collision_count = 0
     self.uds_radar_reawakened = False
     self.mqb_safety_rx_healthy = False
     self.pcm_controls_allowed = False
@@ -335,6 +336,16 @@ class CarState(CarStateBase):
       self._radar_was_none = False
       acc_06_pt_state = pt_cp.message_states.get(0x122)
       if acc_06_pt_state is not None:
+        if (
+          self.CP.openpilotLongitudinalControl
+          and can_bus.radar != can_bus.pt
+          and acc_06_pt_state.timestamps
+          and self._acc_06_baseline_last_ts >= 0
+          and acc_06_pt_state.timestamps[-1] > self._acc_06_baseline_last_ts
+        ):
+          self._acc_06_pt_collision_count += 1
+          if self._acc_06_pt_collision_count >= 5:
+            self.uds_radar_reawakened = True
         if acc_06_pt_state.timestamps:
           self._acc_06_baseline_last_ts = acc_06_pt_state.timestamps[-1]
         self._acc_06_baseline_first_seen = acc_06_pt_state.first_seen_nanos

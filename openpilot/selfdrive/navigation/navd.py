@@ -168,6 +168,9 @@ class RouteEngine:
 
     self.pm.send('navInstruction', msg)
 
+    # Bridge live navd instruction to Audi Q3 Turn-by-Turn controller (NavManeuverJson)
+    self._publish_nav_maneuver_param(msg.navInstruction)
+
     # Transition to next route segment
     if distance_to_maneuver_along_geometry < -MANEUVER_TRANSITION_THRESHOLD:
       if self.step_idx + 1 < len(self.route):
@@ -181,6 +184,19 @@ class RouteEngine:
           self.params.remove("NavDestination")
           self.clear_route()
 
+  def _publish_nav_maneuver_param(self, nav_instruction) -> None:
+    try:
+      import json
+      from openpilot.selfdrive.controls.lib.turn_by_turn import maneuver_from_nav_instruction
+      maneuver = maneuver_from_nav_instruction(nav_instruction) if nav_instruction is not None else None
+      payload = json.dumps(maneuver, ensure_ascii=False) if maneuver is not None else ""
+      if hasattr(self.params, "put_nonblocking"):
+        self.params.put_nonblocking("NavManeuverJson", payload)
+      elif hasattr(self.params, "put"):
+        self.params.put("NavManeuverJson", payload)
+    except Exception:
+      pass
+
   def send_route(self):
     coords = np.concatenate(self.route_geometry) if self.route_geometry is not None else np.empty((0, 2))
     msg = messaging.new_message('navRoute', valid=True)
@@ -192,6 +208,7 @@ class RouteEngine:
     self.route_geometry = None
     self.step_idx = None
     self.nav_destination = None
+    self._publish_nav_maneuver_param(None)
 
   def should_recompute(self):
     if self.step_idx is None:

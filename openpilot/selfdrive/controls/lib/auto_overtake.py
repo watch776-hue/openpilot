@@ -80,7 +80,11 @@ def _read_bool_param(params, key: str, default: bool) -> bool:
 
 
 def evaluate_vision_lane_clearance(model_v2, direction: str) -> bool:
-  """Check modelV2 roadEdges & laneLineProbs to verify a drivable adjacent lane exists."""
+  """Check modelV2 roadEdges & laneLineProbs to verify a drivable adjacent lane exists.
+
+  Returns True when model_v2 is None (deferred to explicit caller flags in unit tests);
+  when model_v2 is provided, missing or empty roadEdges/laneLines fail CLOSED (False).
+  """
   if model_v2 is None:
     return True
   if direction not in ("left", "right"):
@@ -90,21 +94,20 @@ def evaluate_vision_lane_clearance(model_v2, direction: str) -> bool:
     lane_lines = getattr(model_v2, "laneLines", None)
     lane_probs = getattr(model_v2, "laneLineProbs", None)
     if road_edges is None or len(road_edges) < 2 or lane_lines is None or len(lane_lines) < 4:
-      return True
+      return False
 
-    # Openpilot convention: y > 0 is left in some frames or y < 0 is left depending on coordinate frame.
     # Use absolute distance between ego lane boundary (index 1=left, 2=right) and corresponding road edge (0=left, 1=right).
     if direction == "left":
       edge_y_list = road_edges[0].y
       lane_y_list = lane_lines[1].y
-      outer_prob = float(lane_probs[0]) if lane_probs is not None and len(lane_probs) >= 4 else 1.0
+      outer_prob = float(lane_probs[0]) if lane_probs is not None and len(lane_probs) >= 4 else 0.0
     else:
       edge_y_list = road_edges[1].y
       lane_y_list = lane_lines[2].y
-      outer_prob = float(lane_probs[3]) if lane_probs is not None and len(lane_probs) >= 4 else 1.0
+      outer_prob = float(lane_probs[3]) if lane_probs is not None and len(lane_probs) >= 4 else 0.0
 
     if edge_y_list is None or lane_y_list is None or len(edge_y_list) == 0 or len(lane_y_list) == 0:
-      return True
+      return False
 
     edge_y = float(edge_y_list[0])
     lane_y = float(lane_y_list[0])

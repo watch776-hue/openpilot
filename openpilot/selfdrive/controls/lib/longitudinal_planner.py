@@ -141,7 +141,9 @@ def extract_stop_distance(model, radar_state, v_ego: float, experimental_mode: b
   return min(candidates) if candidates else None
 
 
-def extract_adjacent_targets(model, radar_state, v_ego: float, sm=None, explicit_targets=None) -> list[dict[str, float]]:
+def extract_adjacent_targets(model, radar_state, v_ego: float, sm=None, explicit_targets=None,
+                             lead_y_hist: dict[str, tuple[float, float]] | None = None,
+                             dt: float = DT_MDL) -> list[dict[str, float]]:
   """Collect adjacent-lane vehicle tracks for F20 proactive cut-in anticipation."""
   targets: list[dict[str, float]] = []
 
@@ -153,15 +155,27 @@ def extract_adjacent_targets(model, radar_state, v_ego: float, sm=None, explicit
 
   if radar_state is not None:
     try:
-      for lead in (radar_state.leadOne, radar_state.leadTwo):
-        if lead.present and 1.1 <= abs(float(lead.yRel)) <= 3.8 and float(lead.dRel) > 0.5:
+      for key, lead in (("leadOne", radar_state.leadOne), ("leadTwo", radar_state.leadTwo)):
+        if lead.present and float(lead.dRel) > 0.5:
+          y_now = float(lead.yRel)
+          d_now = float(lead.dRel)
           v_lat = float(lead.deprecated.vLat) if hasattr(lead, "deprecated") else 0.0
-          targets.append({
-            "d_rel": float(lead.dRel),
-            "y_rel": float(lead.yRel),
-            "v_rel": float(lead.vRel),
-            "v_y_rel": v_lat,
-          })
+          if lead_y_hist is not None:
+            prev = lead_y_hist.get(key)
+            if prev is not None and dt > 1e-3 and abs(d_now - prev[1]) < 8.0:
+              v_lat_est = (y_now - prev[0]) / dt
+              if abs(v_lat) < 1e-3 and abs(v_lat_est) < 10.0:
+                v_lat = v_lat_est
+            lead_y_hist[key] = (y_now, d_now)
+          if 1.1 <= abs(y_now) <= 3.8:
+            targets.append({
+              "d_rel": d_now,
+              "y_rel": y_now,
+              "v_rel": float(lead.vRel),
+              "v_y_rel": v_lat,
+            })
+        elif lead_y_hist is not None:
+          lead_y_hist.pop(key, None)
     except Exception:
       pass
 
@@ -169,10 +183,11 @@ def extract_adjacent_targets(model, radar_state, v_ego: float, sm=None, explicit
     try:
       for lead in getattr(model, "leadsV3", ()):
         if float(lead.prob) > 0.3 and len(lead.x) >= 1 and len(lead.y) >= 2:
-          y0 = float(lead.y[0])
+          # radard.py convention: device-frame lead.y is right-positive; car-frame y_rel is left-positive
+          y0 = -float(lead.y[0])
           if 1.1 <= abs(y0) <= 3.8 and float(lead.x[0]) > 0.5:
             dt_l = (float(lead.t[1]) - float(lead.t[0])) if len(lead.t) >= 2 else 2.0
-            v_y = (float(lead.y[1]) - y0) / max(dt_l, 0.1)
+            v_y = (-float(lead.y[1]) - y0) / max(dt_l, 0.1)
             v_rel = (float(lead.v[0]) - v_ego) if len(lead.v) >= 1 else 0.0
             targets.append({
               "d_rel": float(lead.x[0]),
@@ -226,6 +241,7 @@ class LongitudinalPlanner:
     self.nav_plan = self.turn_by_turn.last_result
     self.proactive_result = None
     self.overtake_plan = self.auto_overtake.last_result
+    self._lead_y_hist: dict[str, tuple[float, float]] = {}
 
     self.v_desired_trajectory = np.zeros(CONTROL_N)
     self.a_desired_trajectory = np.zeros(CONTROL_N)
@@ -362,7 +378,12 @@ class LongitudinalPlanner:
     self.output_should_stop = any(s for _, _, s in candidates)
 
     # F20: Proactive cut-in anticipation & early smooth red-light / stationary queue deceleration
-    resolved_adjacent = extract_adjacent_targets(model, radar_state, v_ego, sm=sm, explicit_targets=adjacent_targets)
+    if reset_state:
+      self._lead_y_hist.clear()
+    resolved_adjacent = extract_adjacent_targets(
+      model, radar_state, v_ego, sm=sm, explicit_targets=adjacent_targets,
+      lead_y_hist=self._lead_y_hist, dt=self.dt,
+    )
     resolved_stop_m = extract_stop_distance(model, radar_state, v_ego, self.experimental_mode, sm=sm, explicit_stop_m=stop_distance_m)
     self.proactive_result = self.proactive_long.update(
       v_ego,

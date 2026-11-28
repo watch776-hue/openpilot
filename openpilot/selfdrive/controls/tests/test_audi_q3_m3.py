@@ -67,6 +67,14 @@ def _make_sm(
   model = log.ModelDataV2()
   model.action.desiredAcceleration = float(desired_accel)
   model.action.shouldStop = bool(should_stop)
+  model.roadEdges = [log.XYZTData(y=[-5.8, -5.8]), log.XYZTData(y=[5.8, 5.8])]
+  model.laneLines = [
+    log.XYZTData(y=[-5.4, -5.4]),
+    log.XYZTData(y=[-1.8, -1.8]),
+    log.XYZTData(y=[1.8, 1.8]),
+    log.XYZTData(y=[5.4, 5.4]),
+  ]
+  model.laneLineProbs = [0.9, 0.9, 0.9, 0.9]
   if abs(curv_val) > 0.0:
     n = 33
     model.position.t = [float(i) * 0.3 for i in range(n)]
@@ -915,8 +923,8 @@ class TestAudiQ3M3(unittest.TestCase):
     pre_inputs = extract_desire_inputs(sm, None, False)
     self.assertFalse(pre_inputs["has_lead"])
     self.assertEqual(pre_inputs["v_cruise"], 0.0)
-    self.assertTrue(pre_inputs["left_lane_safe"])
-    self.assertTrue(pre_inputs["right_lane_safe"])
+    self.assertFalse(pre_inputs["left_lane_safe"])
+    self.assertFalse(pre_inputs["right_lane_safe"])
     self.assertFalse(pre_inputs["rhd"])
 
     # 3. Build real capnp modelV2 helper (clear vs barrier-blocked adjacent lane)
@@ -989,6 +997,49 @@ class TestAudiQ3M3(unittest.TestCase):
     for _ in range(25):
       dh_nud_blocked.update(sm["carState"], True, 0.5, **inputs_blink_blocked)
     self.assertEqual(dh_nud_blocked.desire, log.Desire.none)
+
+  def test_cross_verify_navd_bridge_fail_closed_and_radar_vlat_estimator(self) -> None:
+    from types import SimpleNamespace
+    from openpilot.selfdrive.controls.lib.turn_by_turn import maneuver_from_nav_instruction
+    from openpilot.selfdrive.controls.lib.longitudinal_planner import extract_adjacent_targets
+
+    # 1. navd navInstruction -> TurnByTurn maneuver conversion
+    nav_exit = SimpleNamespace(
+      maneuverType="off ramp",
+      maneuverModifier="slight right",
+      maneuverDistance=180.0,
+      maneuverPrimaryText="林口交流道",
+    )
+    m_exit = maneuver_from_nav_instruction(nav_exit)
+    self.assertIsNotNone(m_exit)
+    assert m_exit is not None
+    self.assertEqual(m_exit["maneuver_type"], "exit_right")
+    self.assertAlmostEqual(m_exit["distance_m"], 180.0)
+    self.assertEqual(m_exit["road_name"], "林口交流道")
+
+    nav_turn = SimpleNamespace(
+      maneuverType="turn",
+      maneuverModifier="left",
+      maneuverDistance=45.0,
+      maneuverPrimaryText="忠孝東路",
+    )
+    m_turn = maneuver_from_nav_instruction(nav_turn)
+    assert m_turn is not None
+    self.assertEqual(m_turn["maneuver_type"], "turn_left")
+
+    # 2. Fail-closed when non-None modelV2 has empty roadEdges/laneLines
+    empty_model = log.ModelDataV2()
+    self.assertFalse(evaluate_vision_lane_clearance(empty_model, "left"))
+    self.assertFalse(evaluate_vision_lane_clearance(empty_model, "right"))
+
+    # 3. Stateful radarState yRel differentiation detects closing cut-in even with deprecated.vLat == 0.0
+    hist: dict[str, tuple[float, float]] = {}
+    r1 = log.RadarState(leadTwo=log.RadarState.LeadData(present=True, dRel=24.0, yRel=2.6, vRel=-2.0))
+    r2 = log.RadarState(leadTwo=log.RadarState.LeadData(present=True, dRel=23.9, yRel=2.55, vRel=-2.0))
+    extract_adjacent_targets(None, r1, 25.0, lead_y_hist=hist, dt=0.05)
+    tgts = extract_adjacent_targets(None, r2, 25.0, lead_y_hist=hist, dt=0.05)
+    self.assertEqual(len(tgts), 1)
+    self.assertLess(tgts[0]["v_y_rel"], -0.5)  # -1.0 m/s inward closing toward ego lane
 
 
 if __name__ == "__main__":
