@@ -82,6 +82,14 @@ class TestAudiQ3UI(unittest.TestCase):
 
     layout = AudiQ3Layout(params=self._params)
     self.assertEqual(layout.topology_card.diagnostics["topology_id"], "T3")
+    self._params.put("AudiQ3StartupDiagnostics", {"phase": "waiting_can", "started": "2026-01-01T12:00:00+00:00"}, block=True)
+    layout.refresh_from_params()
+    self.assertEqual(layout.startup_card.diagnostics["headline"], tr("Waiting for the first CAN message"))
+    self._params.put("AudiQ3StartupDiagnostics", {"phase": "complete", "master": True, "passive": True, "vehicle": "MOCK",
+                     "unknown": True, "bus_ids": {"0": 3}, "radar": [], "bsm": [0], "safety": ["noOutput"]}, block=True)
+    layout.refresh_from_params()
+    self.assertEqual(layout.startup_card.diagnostics["badge_text"], "Dashcam Mode")
+    self.assertIn("noOutput", layout.startup_card.diagnostic_text)
 
     self.assertFalse(hasattr(layout, "set_harness_mode"))
     self.assertFalse(hasattr(layout, "set_car_selected"))

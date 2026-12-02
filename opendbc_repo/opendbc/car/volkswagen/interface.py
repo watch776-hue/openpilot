@@ -21,9 +21,10 @@ from opendbc.car.volkswagen.values import (
 RADAR_ACC_06_ADDR = 0x122
 
 
-def apply_q3_j533_firmware_limits(CP: structs.CarParams) -> None:
+def apply_q3_j533_firmware_limits(CP: structs.CarParams) -> bool:
+  """Return whether the Q3 firmware compatibility check selected dashcam mode."""
   if CP.carFingerprint != CAR.AUDI_Q3_MK2:
-    return
+    return False
   # The bundled upstream firmware routes powertrain on 0 and isolated radar on 2.
   # Only LONG_CONTROL is defined for its Volkswagen MQB safety model.
   unsupported = (VolkswagenFlags.BUS_SWAP | VolkswagenFlags.RADAR_BUS1 |
@@ -32,12 +33,13 @@ def apply_q3_j533_firmware_limits(CP: structs.CarParams) -> None:
       and not CP.flags & unsupported and len(CP.safetyConfigs) == 1
       and CP.safetyConfigs[0].safetyModel == structs.CarParams.SafetyModel.volkswagen
       and not (CP.safetyConfigs[0].safetyParam & ~int(VolkswagenSafetyFlags.LONG_CONTROL))):
-    return
+    return False
   CP.dashcamOnly = True
   CP.passive = True
   CP.openpilotLongitudinalControl = False
   CP.alphaLongitudinalAvailable = False
   CP.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.noOutput)]
+  return True
 
 
 def _read_param_raw(key: str) -> str | None:

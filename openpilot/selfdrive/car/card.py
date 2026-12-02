@@ -21,6 +21,7 @@ from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from opendbc.car.volkswagen.interface import apply_q3_j533_firmware_limits
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
+from openpilot.selfdrive.car.audi_q3_diagnostics import StartupDiagnostics
 from openpilot.selfdrive.car.audi_q3_topology import AudiQ3TopologyProbe
 
 REPLAY = "REPLAY" in os.environ
@@ -96,14 +97,17 @@ class Car:
     self.can_callbacks = can_comm_callbacks(self.can_sock, self.pm.sock['sendcan'])
 
     is_release = self.params.get_bool("IsReleaseBranch")
+    startup = StartupDiagnostics(self.params, cloudlog)
 
     if CI is None:
       # wait for one pandaState and one CAN packet
       print("Waiting for CAN messages...")
+      startup.save("waiting_can")
       while True:
         can = messaging.recv_one_retry(self.can_sock)
         if len(can.can) > 0:
           break
+      startup.save("identifying")
 
       alpha_long_allowed = self.params.get_bool("AlphaLongitudinalEnabled")
 
@@ -113,7 +117,8 @@ class Car:
         with car.CarParams.from_bytes(cached_params_raw) as _cached_params:
           cached_params = _cached_params
 
-      self.CI = get_car(*self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, cached_params)
+      self.CI = get_car(*self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, cached_params,
+                        on_fingerprint=startup.observe_fingerprint)
       self.RI = interfaces[self.CI.CP.carFingerprint].RadarInterface(self.CI.CP)
       self.CP = self.CI.CP
 
@@ -123,7 +128,8 @@ class Car:
       self.CI, self.CP = CI, CI.CP
       self.RI = RI
 
-    apply_q3_j533_firmware_limits(self.CP)
+    startup.interface_selected(self.CP)
+    firmware_limited = apply_q3_j533_firmware_limits(self.CP)
     self.CP.alternativeExperience = 0
     openpilot_enabled_toggle = self.params.get_bool("OpenpilotEnabledToggle")
     controller_available = self.CI.CC is not None and openpilot_enabled_toggle and not self.CP.dashcamOnly
@@ -153,6 +159,8 @@ class Car:
             self.CI.CC.secoc_key = saved_secoc_key
         else:
           cloudlog.warning("Saved SecOC key is invalid")
+
+    startup.finish(self.CP, firmware_limited, openpilot_enabled_toggle, self.CI.CC is not None)
 
     # Write previous route's CarParams
     prev_cp = self.params.get("CarParamsPersistent")

@@ -1127,3 +1127,111 @@ msgid "Preview: Sport"
 msgstr "預判減速：運動"
 
 
+
+msgid "Pending"
+msgstr "等待中"
+
+msgid "No startup report yet"
+msgstr "尚無啟動紀錄"
+
+msgid "This report is saved when the car starts. You can read it again after parking."
+msgstr "點火後會記錄啟動結果，停車後仍可讀取。"
+
+msgid "No sample"
+msgstr "尚無取樣"
+
+msgid "Not seen"
+msgstr "本次未收到"
+
+msgid "Last startup"
+msgstr "最近一次啟動"
+
+msgid "Waiting for the first CAN message"
+msgstr "正在等待車輛傳入 CAN 訊號"
+
+msgid "Identifying vehicle"
+msgstr "正在辨識車型"
+
+msgid "Startup report unreadable"
+msgstr "無法讀取啟動紀錄"
+
+msgid "No vehicle decision was recorded at this stage."
+msgstr "車型辨識尚未完成。"
+
+msgid "Control available"
+msgstr "控制可用"
+
+msgid "Vehicle"
+msgstr "辨識車型"
+
+msgid "Main switch at startup"
+msgstr "啟動時的 openpilot 主開關"
+
+msgid "On"
+msgstr "開啟"
+
+msgid "Off"
+msgstr "關閉"
+
+msgid "Vehicle identification found no matching model."
+msgstr "未能辨識車型。"
+
+msgid "The openpilot main switch was off at startup."
+msgstr "本次啟動時，openpilot 主開關為關閉。"
+
+msgid "The vehicle interface has no controller."
+msgstr "此車型無可用的控制器。"
+
+msgid "Q3 routing or safety settings failed the firmware check."
+msgstr "Q3 的線束或安全設定未通過韌體檢查。"
+
+msgid "Powertrain was identified on CAN 2. This firmware expects CAN 0."
+msgstr "動力訊號在 CAN 2，韌體需要 CAN 0。"
+
+msgid "Radar was identified on CAN 1. This firmware expects CAN 2."
+msgstr "雷達在 CAN 1，韌體需要 CAN 2。"
+
+msgid "Startup could not confirm the isolated radar route on CAN 2."
+msgstr "啟動時無法確認雷達在獨立的 CAN 2。"
+
+msgid "The selected radar mode is unsupported by this firmware."
+msgstr "韌體不支援目前的雷達模式。"
+
+msgid "The vehicle interface selected recording only."
+msgstr "車型介面指定只錄影。"
+
+msgid "Vehicle security key unavailable."
+msgstr "未收到車輛安全金鑰。"
+
+msgid "Recording only was selected."
+msgstr "本次啟動只錄影。"
+
+msgid "Startup checks passed. Engagement is a separate status."
+msgstr "啟動檢查通過，駕駛畫面會顯示是否已啟用。"
+
+msgid "CAN IDs at identification"
+msgstr "辨識時的 CAN ID 數量"
+
+msgid "Radar"
+msgstr "雷達"
+
+msgid "Safety configuration"
+msgstr "安全設定"
+
+msgid "Identification source"
+msgstr "辨識來源"
+
+msgid "Firmware entries"
+msgstr "韌體回應數量"
+
+msgid "No saved post-relay scan"
+msgstr "尚無繼電器開啟後的掃描紀錄"
+
+msgid "The post-relay scan does not run in Dashcam Mode. See the startup report above."
+msgstr "錄影模式下不會執行此項掃描。請讀取上方的啟動紀錄。"
+
+msgid "Last post-relay scan"
+msgstr "最近一次繼電器掃描"
+
+msgid "Audi Q3 startup report"
+msgstr "Audi Q3 啟動診斷"

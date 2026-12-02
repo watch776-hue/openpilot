@@ -8,6 +8,7 @@ from typing import Any
 import raylib_nb as rl
 
 from openpilot.common.params import Params
+from openpilot.selfdrive.ui.layouts.settings.audi_q3_report import format_startup_report
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.system.ui.lib.multilang import tr, tr_noop
@@ -158,10 +159,10 @@ def format_topology_diagnostics(raw: str | bytes | Mapping[str, Any] | None) -> 
       "topology_id": "--",
       "longitudinal_tier": None,
       "badge_text": tr("PENDING"),
-      "headline": tr("Topology: Waiting for post-relay CAN scan"),
+      "headline": tr("No saved post-relay scan"),
       "bus_map_line": "PT: --  |  CAM: --  |  Radar: --  |  BSM(0x30F): --",
       "flags_line": tr("OP Long: Pending  |  UDS Radar Silence: No"),
-      "summary_text": tr("Start the vehicle (ignition ON) or run diagnose_audi_q3_harness.py to populate live custom harness topology diagnostics."),
+      "summary_text": tr("The post-relay scan does not run in Dashcam Mode. See the startup report above."),
     }
 
   parsed = parse_detected_topology(raw)
@@ -209,6 +210,9 @@ class TopologyDiagnosticCard(Widget):
 
   CARD_PADDING = 28
   MIN_HEIGHT = 360
+  PARAM_KEY = "AudiQ3DetectedTopology"
+  TITLE = tr_noop("Last post-relay scan")
+  format_report = staticmethod(format_topology_diagnostics)
 
   def __init__(self, params: Params | None = None):
     super().__init__()
@@ -222,7 +226,7 @@ class TopologyDiagnosticCard(Widget):
       text_color=TEXT_SECONDARY,
     )
     self._last_raw: str | None = None
-    self._diag: dict[str, Any] = format_topology_diagnostics(None)
+    self._diag: dict[str, Any] = self.format_report(None)
     self.set_rect(rl.Rectangle(0, 0, 1200, self.MIN_HEIGHT))
     self.refresh()
 
@@ -248,19 +252,19 @@ class TopologyDiagnosticCard(Widget):
   def refresh(self, raw: str | bytes | Mapping[str, Any] | None = None) -> dict[str, Any]:
     if raw is None:
       try:
-        raw = self._params.get("AudiQ3DetectedTopology", return_default=True)
+        raw = self._params.get(self.PARAM_KEY, return_default=True)
       except Exception:
         raw = ""
     raw_key = raw if isinstance(raw, str) else json.dumps(raw, sort_keys=True, ensure_ascii=False) if isinstance(raw, Mapping) else str(raw)
     if raw_key != self._last_raw or not self._diag:
       self._last_raw = raw_key
-      self._diag = format_topology_diagnostics(raw)
+      self._diag = self.format_report(raw)
       self._summary_html.parse_html_content(self._diag["summary_text"])
       self._recalc_height()
     return self._diag
 
   def _recalc_height(self) -> None:
-    content_w = max(int(self._rect.width) - self.CARD_PADDING * 2, 300)
+    content_w = max(int(self._rect.width) - 20 - self.CARD_PADDING * 2, 200)
     summary_h = self._summary_html.get_total_height(content_w)
     self._rect.height = max(float(self.MIN_HEIGHT), 235.0 + summary_h + self.CARD_PADDING)
 
@@ -286,7 +290,7 @@ class TopologyDiagnosticCard(Widget):
     w = card_rect.width - self.CARD_PADDING * 2
 
     # Header + tier badge
-    title_text = tr("Audi Q3 / Harness & Full-Auto Settings")
+    title_text = tr(self.TITLE)
     rl.draw_text_ex(self._font_bold, title_text, rl.Vector2(x, y), 44, 0, TEXT_PRIMARY)
 
     badge_text = self._diag["badge_text"]
@@ -314,6 +318,12 @@ class TopologyDiagnosticCard(Widget):
 
     summary_h = self._summary_html.get_total_height(int(max(w, 200)))
     self._summary_html.render(rl.Rectangle(x, y, max(w, 200), summary_h))
+
+
+class StartupDiagnosticCard(TopologyDiagnosticCard):
+  PARAM_KEY = "AudiQ3StartupDiagnostics"
+  TITLE = tr_noop("Audi Q3 startup report")
+  format_report = staticmethod(format_startup_report)
 
 
 def _safe_get_int(params: Params, key: str, default: int, valid_range: range) -> int:
@@ -346,6 +356,7 @@ class AudiQ3Layout(Widget):
     super().__init__()
     self._params = params or Params()
     self._last_refresh_t = 0.0
+    self.startup_card = StartupDiagnosticCard(self._params)
     self.topology_card = TopologyDiagnosticCard(self._params)
 
     # 2. ExperimentalMode (E2E Red/Green Light Stop & Go)
@@ -436,6 +447,7 @@ class AudiQ3Layout(Widget):
 
     self._scroller = Scroller(
       [
+        self.startup_card,
         self.topology_card,
         self._experimental_toggle,
         self._vtsc_toggle,
@@ -453,6 +465,7 @@ class AudiQ3Layout(Widget):
     ui_state.add_offroad_transition_callback(self.refresh_from_params)
 
   def refresh_from_params(self) -> None:
+    self.startup_card.refresh()
     self.topology_card.refresh()
     for key, item in self._bool_toggles.items():
       item.action_item.set_state(_safe_get_bool(self._params, key, True))
@@ -478,6 +491,7 @@ class AudiQ3Layout(Widget):
     now = time.monotonic()
     if now - self._last_refresh_t >= self.REFRESH_INTERVAL_S:
       self._last_refresh_t = now
+      self.startup_card.refresh()
       self.topology_card.refresh()
 
   def show_event(self) -> None:

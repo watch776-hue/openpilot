@@ -47,6 +47,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"AudiQ3DetectedTopology", {PERSISTENT, STRING, ""}},
     {"AudiQ3HarnessMode", {PERSISTENT, INT, "0"}},
     {"AudiQ3LongitudinalPreview", {PERSISTENT, INT, "0"}},
+    {"AudiQ3StartupDiagnostics", {PERSISTENT, JSON}},
     {"AudiQ3TorqueController", {PERSISTENT, BOOL, "1"}},
     {"AudiQ3UdsRadarDisableOptIn", {PERSISTENT, BOOL, "0"}},
     {"CarSelected", {PERSISTENT, STRING, ""}},
