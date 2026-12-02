@@ -1769,12 +1769,12 @@ class TestAudiQ3LargeTurnEpsAntiFault(unittest.TestCase):
       with self.subTest(direction="left" if sign > 0 else "right"):
         CI = CarInterface(CP)
         safety = _init_libsafety(CP)
-        safety.set_controls_allowed(True)
+        self.assertFalse(safety.get_controls_allowed())
         plant = MQBCanPlant(pt_bus=0, cam_bus=2, radar_bus=2)
         hca_parser = CANParser("vw_mqb", [("HCA_01", float("nan"))], 0)
         now_ns = 0
 
-        CC = structs.CarControl(enabled=True, latActive=True, longActive=True)
+        CC = structs.CarControl(enabled=True, latActive=True, longActive=False)
         CC.actuators.torque = 1.0 * sign  # Full +-300 request
         CC.actuators.accel = -0.2
         CC.actuators.longControlState = LongCtrlState.pid
@@ -1799,6 +1799,7 @@ class TestAudiQ3LargeTurnEpsAntiFault(unittest.TestCase):
         saw_recovered_5 = False
         prev_hca_torque = 0
 
+        # Let the CAN inputs settle in standby before the driver engages stock ACC.
         for idx, raw_angle in enumerate(angles):
           angle = sign * raw_angle
           prev_angle = angles[idx - 1] * sign if idx > 0 else 0.0
@@ -1808,7 +1809,7 @@ class TestAudiQ3LargeTurnEpsAntiFault(unittest.TestCase):
           safety.set_timer(idx * 10_000)
           rx = plant.step_frames(
             v_kph=35.0,
-            tsk_status=2,
+            tsk_status=2 if idx < 14 else 3,
             steer_angle_deg=angle,
             steer_rate_deg=rate,
             hca_status=eps_status,
@@ -1872,7 +1873,7 @@ class TestAudiQ3LargeTurnEpsAntiFault(unittest.TestCase):
     for sign, expected_sat, expected_dither in ((1, 300, 299), (-1, -300, -299)):
       CI = CarInterface(CP)
       safety = _init_libsafety(CP)
-      safety.set_controls_allowed(True)
+      self.assertFalse(safety.get_controls_allowed())
       plant = MQBCanPlant(pt_bus=0, cam_bus=2, radar_bus=2)
       hca_parser = CANParser("vw_mqb", [("HCA_01", float("nan"))], 0)
       now_ns = 0
@@ -1882,9 +1883,10 @@ class TestAudiQ3LargeTurnEpsAntiFault(unittest.TestCase):
       CC_reader = CC.as_reader()
 
       torques: list[int] = []
+      # Let the CAN inputs settle in standby before the driver engages stock ACC.
       for idx in range(800):  # 8.0s at 100Hz = 400 HCA_01 frames at 50Hz (> 6.0s EPS limit)
         safety.set_timer(idx * 10_000)
-        rx = plant.step_frames(v_kph=60.0, tsk_status=2, steer_angle_deg=25.0 * sign)
+        rx = plant.step_frames(v_kph=60.0, tsk_status=2 if idx < 14 else 3, steer_angle_deg=25.0 * sign)
         for msg in rx:
           self.assertEqual(safety.safety_rx_hook(libsafety_py.make_CANPacket(msg.address, msg.src, msg.dat)), 1)
         CI.update([(now_ns, rx)])
