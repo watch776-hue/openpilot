@@ -1,12 +1,12 @@
 import math
 import numpy as np
 from opendbc.can import CANPacker
-from opendbc.car import Bus, DT_CTRL, make_tester_present_msg, structs
+from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.lateral import apply_driver_steer_torque_limits
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.volkswagen import mebcan, mlbcan, mqbcan, pqcan
-from opendbc.car.volkswagen.values import CanBus, CarControllerParams, VolkswagenFlags, VolkswagenSafetyFlags
+from opendbc.car.volkswagen.values import CanBus, CarControllerParams, VolkswagenFlags
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
@@ -20,8 +20,6 @@ HCA_DRIVER_PRESSED_ANGLE_FULL_DEG = 65.0
 HCA_DRIVER_PRESSED_RATE_FULL_DEG_S = 110.0
 HCA_DRIVER_PRESSED_SCALE = 0.75
 
-RADAR_UDS_TX_ADDR = 0x757
-TESTER_PRESENT_STEP = 50  # 2Hz at 100Hz CarController loop
 GRA_MIN_TARGET_KPH = 30
 
 
@@ -118,10 +116,6 @@ class CarController(CarControllerBase):
     self.gra_button_cooldown_ticks = 0
     self.gra_pulse_action: str | None = None
     self._hca_envelope_standby = False
-    self.aeb_spoof_enabled = bool(
-      CP.openpilotLongitudinalControl
-      and any(cfg.safetyParam & VolkswagenSafetyFlags.AEB_SPOOF for cfg in CP.safetyConfigs)
-    )
     self.hca_mitigation = HCAMitigation(self.CCP)
 
   def update(self, CC, CS, now_nanos):
@@ -145,10 +139,6 @@ class CarController(CarControllerBase):
       and CS.out.canValid
       and mqb_safety_rx_healthy
       and panda_op_controls_allowed
-    )
-    self.aeb_spoof_enabled = bool(
-      op_long_allowed
-      and any(cfg.safetyParam & VolkswagenSafetyFlags.AEB_SPOOF for cfg in self.CP.safetyConfigs)
     )
 
     # **** Steering Controls ************************************************ #
@@ -195,19 +185,6 @@ class CarController(CarControllerBase):
         angle_finite = math.isfinite(CS.out.steeringAngleDeg)
         rate_finite = math.isfinite(CS.out.steeringRateDeg)
 
-        has_alka_flag = any(
-          cfg.safetyParam & VolkswagenSafetyFlags.ALWAYS_ON_LATERAL for cfg in self.CP.safetyConfigs
-        )
-        alka_allowed = bool(
-          is_mqb
-          and has_alka_flag
-          and CS.out.cruiseState.available
-          and CS.out.vEgoRaw > 0
-          and CS.out.canValid
-          and not CS.out.steerFaultPermanent
-          and mqb_safety_rx_healthy
-          and getattr(CS, "panda_alka_allowed", True)
-        )
         op_long_lat_allowed = bool(
           op_long_allowed
           and CC.longActive
@@ -228,7 +205,7 @@ class CarController(CarControllerBase):
             )
           )
         )
-        mqb_lat_allowed = (not is_mqb) or alka_allowed or mqb_controls_lat_allowed
+        mqb_lat_allowed = not is_mqb or (CC.enabled and not CS.out.brakePressed and mqb_controls_lat_allowed)
 
         if CC.latActive and mqb_lat_allowed:
           if is_mqb:
@@ -270,7 +247,7 @@ class CarController(CarControllerBase):
           else:
             self._hca_envelope_standby = False
 
-          if self.apply_torque_last != 0 and mqb_lat_allowed:
+          if not is_mqb and self.apply_torque_last != 0:
             apply_torque = apply_driver_steer_torque_limits(0, self.apply_torque_last, safe_driver_torque, self.CCP)
           else:
             apply_torque = 0
@@ -335,14 +312,6 @@ class CarController(CarControllerBase):
 
         self.accel_last = accel
 
-      if self.aeb_spoof_enabled and self.CCS is mqbcan:
-        fcw_alert = hud_control.visualAlert == VisualAlert.fcw
-        if self.frame % self.CCP.AEB_CONTROL_STEP == 0:
-          can_sends.append(mqbcan.create_acc_10(self.packer_pt, self.CAN.pt, fcw_active=fcw_alert, aeb_active=False, accel=0.0))
-        if self.frame % self.CCP.AEB_HUD_STEP == 0:
-          can_sends.append(mqbcan.create_acc_15(self.packer_pt, self.CAN.pt, aeb_supported=False, fcw_active=fcw_alert))
-        if self.frame % TESTER_PRESENT_STEP == 0:
-          can_sends.append(make_tester_present_msg(RADAR_UDS_TX_ADDR, self.CAN.pt, suppress_response=True))
     elif uds_radar_reawakened:
       self.accel_last = 0.0
 

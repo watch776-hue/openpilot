@@ -17,7 +17,6 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.gps import get_gps_location_service
 
 from openpilot.selfdrive.car.car_events import CarEvents
-from openpilot.selfdrive.controls.controlsd import compute_alka_lat_active
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.selfdrived.events import Events, ET
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
@@ -102,7 +101,6 @@ class SelfdriveD:
     self.is_metric = self.params.get_bool("IsMetric")
     self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
     self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
-    self.always_on_lateral_enabled = bool(self.params.get("AlwaysOnLateral", return_default=True))
     openpilot_enabled = self.params.get_bool("OpenpilotEnabledToggle")
 
     car_recognized = self.CP.brand != 'mock'
@@ -117,7 +115,6 @@ class SelfdriveD:
     self.initialized = False
     self.enabled = False
     self.active = False
-    self.lat_active = False
     self.prev_should_stop = False
     self.mismatch_counter = 0
     self.cruise_mismatch_counter = 0
@@ -577,11 +574,6 @@ class SelfdriveD:
     self.update_events(CS)
     if not self.CP.passive and self.initialized:
       self.enabled, self.active = self.state_machine.update(self.events)
-      self.lat_active = self.active or compute_alka_lat_active(
-        self.CP, CS, self.always_on_lateral_enabled, self.events.to_msg()
-      )
-    else:
-      self.lat_active = False
     self.update_alerts(CS)
 
     self.publish_selfdriveState(CS)
@@ -593,7 +585,6 @@ class SelfdriveD:
       self.is_metric = self.params.get_bool("IsMetric")
       self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
       self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
-      self.always_on_lateral_enabled = bool(self.params.get("AlwaysOnLateral", return_default=True))
       self.personality = self.params.get("LongitudinalPersonality", return_default=True)
       time.sleep(0.1)
 

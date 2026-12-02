@@ -396,9 +396,7 @@ typedef struct {
 
   bool volkswagen_longitudinal;
   bool volkswagen_meb_alt_crc;
-  bool volkswagen_always_on_lateral;
   bool volkswagen_radar_bus1;
-  bool volkswagen_aeb_spoof;
   bool volkswagen_bus_swap;
 } SafetySetup;
 

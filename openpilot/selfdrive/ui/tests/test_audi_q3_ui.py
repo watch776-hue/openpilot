@@ -83,12 +83,10 @@ class TestAudiQ3UI(unittest.TestCase):
     layout = AudiQ3Layout(params=self._params)
     self.assertEqual(layout.topology_card.diagnostics["topology_id"], "T3")
 
-    # Exercise all 12 persistent Params controls
-    layout.set_harness_mode(2)
-    self.assertEqual(self._params.get("AudiQ3HarnessMode", return_default=True), 2)
-
-    layout.set_car_selected("AUDI_Q3_MK2")
-    self.assertEqual(self._params.get("CarSelected", return_default=True), "AUDI_Q3_MK2")
+    self.assertFalse(hasattr(layout, "set_harness_mode"))
+    self.assertFalse(hasattr(layout, "set_car_selected"))
+    self.assertNotIn("AlwaysOnLateral", layout._bool_toggles)
+    self.assertNotIn("AudiQ3UdsRadarDisableOptIn", layout._bool_toggles)
 
     layout._on_curve_profile_selected(1)
     self.assertEqual(self._params.get("AudiQ3CurveProfile", return_default=True), 1)
@@ -99,9 +97,7 @@ class TestAudiQ3UI(unittest.TestCase):
     bool_keys = (
       "ExperimentalMode",
       "VisionTurnSpeedControl",
-      "AlwaysOnLateral",
       "AudiQ3TorqueController",
-      "AudiQ3UdsRadarDisableOptIn",
       "TurnByTurnEnabled",
       "HighwayAutoOvertake",
       "NudgelessLaneChange",

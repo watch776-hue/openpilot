@@ -69,12 +69,12 @@ static bool rt_torque_rate_limit_check(int val, int val_last, const int MAX_RT_D
   return safety_max_limit_check(val, highest_val, lowest_val);
 }
 
-// Safety checks for torque-based steering commands with explicit lateral allowed state
-static bool steer_torque_cmd_checks_lat_allowed(int desired_torque, bool steer_req, const TorqueSteeringLimits limits, bool lat_allowed) {
+// Safety checks for torque-based steering commands
+static bool steer_torque_cmd_checks(int desired_torque, bool steer_req, const TorqueSteeringLimits limits) {
   bool violation = false;
   uint32_t ts = safety_ts;
 
-  if (lat_allowed) {
+  if (safety.controls_allowed) {
     // Some safety models support variable torque limit based on vehicle speed
     int max_torque = limits.max_torque;
     if (limits.dynamic_max_torque) {
@@ -109,7 +109,7 @@ static bool steer_torque_cmd_checks_lat_allowed(int desired_torque, bool steer_r
   }
 
   bool torque_requested = desired_torque != 0;
-  if (!lat_allowed && torque_requested) {
+  if (!safety.controls_allowed && torque_requested) {
     violation = true;
   }
 
@@ -151,7 +151,7 @@ static bool steer_torque_cmd_checks_lat_allowed(int desired_torque, bool steer_r
   }
 
   // reset to 0 if either controls is not allowed or there's a violation
-  if (violation || !lat_allowed) {
+  if (violation || !safety.controls_allowed) {
     safety.valid_steer_req_count = 0;
     safety.invalid_steer_req_count = 0;
     safety.desired_torque_last = 0;
@@ -161,11 +161,6 @@ static bool steer_torque_cmd_checks_lat_allowed(int desired_torque, bool steer_r
   }
 
   return violation;
-}
-
-// Safety checks for torque-based steering commands
-static bool steer_torque_cmd_checks(int desired_torque, bool steer_req, const TorqueSteeringLimits limits) {
-  return steer_torque_cmd_checks_lat_allowed(desired_torque, steer_req, limits, safety.controls_allowed);
 }
 
 static bool rt_angle_rate_limit_check(AngleSteeringLimits limits) {

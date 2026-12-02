@@ -12,44 +12,15 @@ from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.system.ui.lib.multilang import tr, tr_noop
 from openpilot.system.ui.lib.text_measure import measure_text_cached
-from openpilot.system.ui.widgets import DialogResult, Widget
+from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.html_render import ElementType, HtmlRenderer
-from openpilot.system.ui.widgets.list_view import button_item, multiple_button_item, toggle_item
-from openpilot.system.ui.widgets.option_dialog import MultiOptionDialog
+from openpilot.system.ui.widgets.list_view import multiple_button_item, toggle_item
 from openpilot.system.ui.widgets.scroller_tici import Scroller
 
 VALID_TOPOLOGY_IDS = frozenset({"T1", "T2", "T3", "T4", "T5", "T_RADARLESS"})
 VALID_BUS_INDICES = frozenset({0, 1, 2})
 
-HARNESS_MODE_LABELS: tuple[tuple[int, str], ...] = (
-  (0, tr_noop("0: AUTO (Auto-Detect)")),
-  (1, tr_noop("1: J533_RADAR_BUS2 (Tier 1 Native E2E)")),
-  (2, tr_noop("2: DUALTAP_RADAR_BUS1 (Tier 1 Radar Bus 1)")),
-  (3, tr_noop("3: CAMERA_UDS_DISABLE (Tier 2 UDS Radar Silence)")),
-  (4, tr_noop("4: CAMERA_STOCK_ACC_SMART_SPEED (Tier 3 Stock ACC)")),
-  (5, tr_noop("5: RADARLESS_FORCE_OP_LONG (Tier 1 Radarless E2E)")),
-)
-
-HARNESS_MODE_SHORT: dict[int, str] = {
-  0: tr_noop("AUTO"),
-  1: tr_noop("J533 Bus 2"),
-  2: tr_noop("DualTap Bus 1"),
-  3: tr_noop("Camera UDS"),
-  4: tr_noop("Stock ACC"),
-  5: tr_noop("Radarless"),
-}
-
-CAR_SELECTED_OPTIONS: tuple[tuple[str, str], ...] = (
-  ("", tr_noop("Auto-Detect")),
-  ("AUDI_Q3_MK2", tr_noop("2024 Audi Q3 MQB (AUDI_Q3_MK2)")),
-)
-
 DESCRIPTIONS = {
-  "AudiQ3HarnessMode": tr_noop(
-    "Select how your custom MQB harness routes CAN buses and radar. " +
-    "AUTO automatically classifies T1-T5 / T_RADARLESS after the panda relay opens. " +
-    "Changing this setting will restart openpilot if the car is powered on."
-  ),
   "ExperimentalMode": tr_noop(
     "Full End-to-End (E2E) longitudinal driving with automatic red-light braking, " +
     "standstill hold, and green-light launch."
@@ -65,17 +36,9 @@ DESCRIPTIONS = {
     "Proactive cut-in anticipation and early smooth red-light / stationary queue deceleration sensitivity: " +
     "Early Comfort (125m), Standard (100m), or Sport (80m)."
   ),
-  "AlwaysOnLateral": tr_noop(
-    "Keep lane centering active (ALKA / MADS) whenever ACC main is on, even after pressing the brake or canceling cruise. " +
-    "Immediately disengages on stalk main-off, reverse, door open, or seatbelt unlatched."
-  ),
   "AudiQ3TorqueController": tr_noop(
     "Use measured 2024 Audi Q3 MQB lateral torque controller (LatControlTorque) for smoother steering. " +
     "Disable to fall back to legacy PID control."
-  ),
-  "AudiQ3UdsRadarDisableOptIn": tr_noop(
-    "Experimental Tier 2 option for T1 camera-only harnesses: sends parked UDS 0x757->0x7C1 silence to J428 radar " +
-    "and spoofs ACC_10/ACC_15. WARNING: Disables factory radar AEB while active; safely falls back to Tier 3 if 0x122 remains live."
   ),
   "TurnByTurnEnabled": tr_noop(
     "Turn-by-Turn navigation assistance: slows ahead of highway exit ramps and urban turns, " +
@@ -88,9 +51,6 @@ DESCRIPTIONS = {
   "NudgelessLaneChange": tr_noop(
     "Initiate automatic lane change 0.8s after activating a turn signal (>= 45 km/h) without nudging the steering wheel. " +
     "Protected by SWA_01 blind-spot and vision lane clearance checks."
-  ),
-  "CarSelected": tr_noop(
-    "Force car fingerprint recognition (AUDI_Q3_MK2) if custom harness or ECU firmware versions cause fingerprint mismatch."
   ),
 }
 
@@ -377,18 +337,6 @@ def _safe_get_bool(params: Params, key: str, default: bool) -> bool:
   return str(val).strip().lower() in ("1", "true", "yes", "on")
 
 
-def _safe_get_str(params: Params, key: str, default: str = "") -> str:
-  try:
-    val = params.get(key, return_default=True)
-  except Exception:
-    return default
-  if val is None:
-    return default
-  if isinstance(val, bytes):
-    return val.decode("utf-8", errors="ignore")
-  return str(val)
-
-
 class AudiQ3Layout(Widget):
   """Dedicated Raylib Settings panel for 2024 Audi Q3 (MQB) custom harness & full-auto features."""
 
@@ -398,20 +346,7 @@ class AudiQ3Layout(Widget):
     super().__init__()
     self._params = params or Params()
     self._last_refresh_t = 0.0
-    self._harness_mode_dialog: MultiOptionDialog | None = None
-    self._car_selected_dialog: MultiOptionDialog | None = None
-
     self.topology_card = TopologyDiagnosticCard(self._params)
-
-    # 1. AudiQ3HarnessMode (0..5 via MultiOptionDialog)
-    self._harness_mode_item = button_item(
-      lambda: tr("Custom Harness Mode"),
-      lambda: tr("SELECT"),
-      lambda: tr(DESCRIPTIONS["AudiQ3HarnessMode"]),
-      callback=self._show_harness_mode_dialog,
-      enabled=lambda: not ui_state.engaged,
-    )
-    self._harness_mode_item.action_item.set_value(self._current_harness_mode_label)
 
     # 2. ExperimentalMode (E2E Red/Green Light Stop & Go)
     self._experimental_toggle = toggle_item(
@@ -457,29 +392,12 @@ class AudiQ3Layout(Widget):
       selected_index=_safe_get_int(self._params, "AudiQ3LongitudinalPreview", 0, range(3)),
     )
 
-    # 6. AlwaysOnLateral (ALKA / MADS)
-    self._alka_toggle = toggle_item(
-      lambda: tr("Always-On Lateral (ALKA / MADS)"),
-      description=lambda: tr(DESCRIPTIONS["AlwaysOnLateral"]),
-      initial_state=_safe_get_bool(self._params, "AlwaysOnLateral", True),
-      callback=lambda state: self._on_bool_toggle("AlwaysOnLateral", state),
-    )
-
     # 7. AudiQ3TorqueController
     self._torque_toggle = toggle_item(
       lambda: tr("Audi Q3 Lateral Torque Controller"),
       description=lambda: tr(DESCRIPTIONS["AudiQ3TorqueController"]),
       initial_state=_safe_get_bool(self._params, "AudiQ3TorqueController", True),
       callback=lambda state: self._on_bool_toggle("AudiQ3TorqueController", state, needs_restart=True),
-      enabled=lambda: not ui_state.engaged,
-    )
-
-    # 8. AudiQ3UdsRadarDisableOptIn
-    self._uds_opt_in_toggle = toggle_item(
-      lambda: tr("T1 Parked UDS Radar Silence (Experimental)"),
-      description=lambda: tr(DESCRIPTIONS["AudiQ3UdsRadarDisableOptIn"]),
-      initial_state=_safe_get_bool(self._params, "AudiQ3UdsRadarDisableOptIn", False),
-      callback=lambda state: self._on_bool_toggle("AudiQ3UdsRadarDisableOptIn", state, needs_restart=True),
       enabled=lambda: not ui_state.engaged,
     )
 
@@ -507,22 +425,10 @@ class AudiQ3Layout(Widget):
       callback=lambda state: self._on_bool_toggle("NudgelessLaneChange", state),
     )
 
-    # 12. CarSelected (Force Car Recognition)
-    self._car_selected_item = button_item(
-      lambda: tr("Force Car Recognition"),
-      lambda: tr("SELECT"),
-      lambda: tr(DESCRIPTIONS["CarSelected"]),
-      callback=self._show_car_selected_dialog,
-      enabled=lambda: not ui_state.engaged,
-    )
-    self._car_selected_item.action_item.set_value(self._current_car_selected_label)
-
     self._bool_toggles = {
       "ExperimentalMode": self._experimental_toggle,
       "VisionTurnSpeedControl": self._vtsc_toggle,
-      "AlwaysOnLateral": self._alka_toggle,
       "AudiQ3TorqueController": self._torque_toggle,
-      "AudiQ3UdsRadarDisableOptIn": self._uds_opt_in_toggle,
       "TurnByTurnEnabled": self._tbt_toggle,
       "HighwayAutoOvertake": self._overtake_toggle,
       "NudgelessLaneChange": self._nudgeless_toggle,
@@ -531,18 +437,14 @@ class AudiQ3Layout(Widget):
     self._scroller = Scroller(
       [
         self.topology_card,
-        self._harness_mode_item,
         self._experimental_toggle,
         self._vtsc_toggle,
         self._curve_profile_item,
         self._preview_profile_item,
-        self._alka_toggle,
         self._torque_toggle,
-        self._uds_opt_in_toggle,
         self._tbt_toggle,
         self._overtake_toggle,
         self._nudgeless_toggle,
-        self._car_selected_item,
       ],
       line_separator=True,
       spacing=0,
@@ -550,35 +452,16 @@ class AudiQ3Layout(Widget):
 
     ui_state.add_offroad_transition_callback(self.refresh_from_params)
 
-  def _current_harness_mode_label(self) -> str:
-    mode = _safe_get_int(self._params, "AudiQ3HarnessMode", 0, range(6))
-    return f"{mode}: {tr(HARNESS_MODE_SHORT[mode])}"
-
-  def _current_car_selected_label(self) -> str:
-    val = _safe_get_str(self._params, "CarSelected", "")
-    return val if val else tr("Auto-Detect")
-
   def refresh_from_params(self) -> None:
     self.topology_card.refresh()
     for key, item in self._bool_toggles.items():
-      default = key != "AudiQ3UdsRadarDisableOptIn"
-      item.action_item.set_state(_safe_get_bool(self._params, key, default))
+      item.action_item.set_state(_safe_get_bool(self._params, key, True))
     self._curve_profile_item.action_item.set_selected_button(
       _safe_get_int(self._params, "AudiQ3CurveProfile", 0, range(3))
     )
     self._preview_profile_item.action_item.set_selected_button(
       _safe_get_int(self._params, "AudiQ3LongitudinalPreview", 0, range(3))
     )
-
-  def set_harness_mode(self, mode: int) -> None:
-    if mode not in range(6):
-      raise ValueError(f"Invalid AudiQ3HarnessMode: {mode}")
-    self._params.put("AudiQ3HarnessMode", int(mode), block=True)
-    self._params.put_bool("OnroadCycleRequested", True, block=True)
-
-  def set_car_selected(self, car_fingerprint: str) -> None:
-    self._params.put("CarSelected", str(car_fingerprint), block=True)
-    self._params.put_bool("OnroadCycleRequested", True, block=True)
 
   def _on_bool_toggle(self, key: str, state: bool, needs_restart: bool = False) -> None:
     self._params.put_bool(key, bool(state), block=True)
@@ -590,50 +473,6 @@ class AudiQ3Layout(Widget):
 
   def _on_preview_profile_selected(self, idx: int) -> None:
     self._params.put("AudiQ3LongitudinalPreview", int(idx), block=True)
-
-  def _show_harness_mode_dialog(self) -> None:
-    current_mode = _safe_get_int(self._params, "AudiQ3HarnessMode", 0, range(6))
-    label_to_mode = {tr(label): mode for mode, label in HARNESS_MODE_LABELS}
-    options = list(label_to_mode.keys())
-    current_label = next((lbl for lbl, m in label_to_mode.items() if m == current_mode), options[0])
-
-    def on_result(result: DialogResult) -> None:
-      if result == DialogResult.CONFIRM and self._harness_mode_dialog is not None:
-        selected = self._harness_mode_dialog.selection
-        if selected in label_to_mode:
-          self.set_harness_mode(label_to_mode[selected])
-          self.refresh_from_params()
-      self._harness_mode_dialog = None
-
-    self._harness_mode_dialog = MultiOptionDialog(
-      tr("Select Custom Harness Mode"),
-      options,
-      current_label,
-      callback=on_result,
-    )
-    gui_app.push_widget(self._harness_mode_dialog)
-
-  def _show_car_selected_dialog(self) -> None:
-    current_car = _safe_get_str(self._params, "CarSelected", "")
-    label_to_val = {tr(label): val for val, label in CAR_SELECTED_OPTIONS}
-    options = list(label_to_val.keys())
-    current_label = next((lbl for lbl, v in label_to_val.items() if v == current_car), options[0])
-
-    def on_result(result: DialogResult) -> None:
-      if result == DialogResult.CONFIRM and self._car_selected_dialog is not None:
-        selected = self._car_selected_dialog.selection
-        if selected in label_to_val:
-          self.set_car_selected(label_to_val[selected])
-          self.refresh_from_params()
-      self._car_selected_dialog = None
-
-    self._car_selected_dialog = MultiOptionDialog(
-      tr("Select Car Fingerprint"),
-      options,
-      current_label,
-      callback=on_result,
-    )
-    gui_app.push_widget(self._car_selected_dialog)
 
   def _update_state(self) -> None:
     now = time.monotonic()

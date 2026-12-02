@@ -237,82 +237,31 @@ class VolkswagenMqbLongMixin:
 
 
 class VolkswagenMqbAlkaMixin:
-  def test_always_on_lateral_state_matrix(self):
-    # Test all 8 TSK_Status values x vehicle_moving when controls_allowed is False
+  def test_legacy_lateral_flag_requires_engagement(self):
     for status in range(8):
-      for moving in (False, True):
+      for speed in (0, 20):
+        with self.subTest(status=status, speed=speed):
+          self._reset_safety_hooks()
+          self._rx(self._tsk_status_msg(False, status=status))
+          self._rx(self._speed_msg(speed))
+          self.safety.set_controls_allowed(0)
+          self.assertTrue(self._tx(self._torque_cmd_msg(0, steer_req=0)))
+          self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
+
+  def test_legacy_lateral_flag_yields_to_driver(self):
+    for brake in (True, False):
+      with self.subTest(brake=brake):
         self._reset_safety_hooks()
-        self._rx(self._tsk_status_msg(False, status=status))
-        self.safety.set_controls_allowed(0)
-        self._rx(self._speed_msg(20 if moving else 0))
+        self._rx(self._tsk_status_msg(True, status=3))
+        self._rx(self._speed_msg(30))
+        self.safety.set_controls_allowed(1)
+        self._set_prev_torque(100)
+        self.assertTrue(self._tx(self._torque_cmd_msg(100)))
+        self._rx(self._motor_14_msg(True) if brake else self._gra_acc_01_msg(cancel=True, bus=self.PT_BUS))
         self.assertFalse(self.safety.get_controls_allowed())
-        alka_active = (status in (2, 3, 4, 5)) and moving
-
-        # Zero torque with steer_req=0 is always allowed
-        self.assertTrue(self._tx(self._torque_cmd_msg(0, steer_req=0)))
-        # Non-zero torque allowed iff ALKA conditions (acc_main_on && vehicle_moving) hold
-        self._set_prev_torque(0)
-        self.assertEqual(alka_active, self._tx(self._torque_cmd_msg(self.MAX_RATE_UP, steer_req=1)), (status, moving))
-
-        if alka_active:
-          # Rate limits (+4 up / -10 down) and +-300 Nm*100 cap still strictly enforced under ALKA
-          self._set_prev_torque(300)
-          self.assertTrue(self._tx(self._torque_cmd_msg(300, steer_req=1)))
-          self._set_prev_torque(300)
-          self.assertFalse(self._tx(self._torque_cmd_msg(301, steer_req=1)))
-          self._set_prev_torque(-300)
-          self.assertTrue(self._tx(self._torque_cmd_msg(-300, steer_req=1)))
-          self._set_prev_torque(-300)
-          self.assertFalse(self._tx(self._torque_cmd_msg(-301, steer_req=1)))
-          self._set_prev_torque(100)
-          self.assertFalse(self._tx(self._torque_cmd_msg(100 + self.MAX_RATE_UP + 1, steer_req=1)))
-
-    # Brake press and Cancel button while moving drop controls_allowed (blocking long accel & GRA Set/Resume)
-    # while keeping HCA_01 ALKA lateral torque active
-    self._reset_safety_hooks()
-    self._rx(self._tsk_status_msg(True, status=3))
-    self._rx(self._speed_msg(30))
-    self.safety.set_controls_allowed(1)
-    self._set_prev_torque(100)
-    self.assertTrue(self._tx(self._torque_cmd_msg(100, steer_req=1)))
-
-    # Driver taps brake while moving -> controls_allowed=False, ALKA lateral remains allowed
-    self._rx(self._motor_14_msg(True))
-    self.assertFalse(self.safety.get_controls_allowed())
-    self.assertTrue(self._tx(self._torque_cmd_msg(104, steer_req=1)))
-    self.assertFalse(self._tx(self._gra_acc_01_msg(resume=1)))
-    self.assertFalse(self._tx(self._gra_acc_01_msg(_set=1)))
-    if self.SAFETY_PARAM & FLAG_VOLKSWAGEN_LONG_CONTROL:
-      self.assertFalse(self._tx(self._acc_06_msg(0.0)))
-      self.assertFalse(self._tx(self._acc_07_msg(0.0)))
-      self.assertTrue(self._tx(self._acc_06_msg(3.01)))
-      self.assertTrue(self._tx(self._acc_07_msg(3.01)))
-
-    # Main switch off (TSK_Status=0) immediately blocks ALKA torque
-    self._rx(self._tsk_status_msg(False, status=0))
-    self.assertFalse(self._tx(self._torque_cmd_msg(100, steer_req=1)))
-
-    # Bad checksum on TSK_06 immediately clears acc_main_on and blocks ALKA torque
-    self._rx(self._tsk_status_msg(False, status=2))
-    self._rx(self._speed_msg(30))
-    self._set_prev_torque(0)
-    self.assertTrue(self._tx(self._torque_cmd_msg(4, steer_req=1)))
-    bad_tsk = libsafety_py.make_CANPacket(MSG_TSK_06, self.PT_BUS, b"\xFF\x00\x00\x02\x00\x00\x00\x00")
-    self.assertFalse(self._rx(bad_tsk))
-    self.assertFalse(self.safety.safety_a.state.acc_main_on)
-    self.assertFalse(self._tx(self._torque_cmd_msg(4, steer_req=1)))
-
-    # Lagging RX (>1s) via safety_tick() clears acc_main_on and blocks ALKA torque
-    self._reset_safety_hooks()
-    self.safety.set_timer(0)
-    self._rx(self._tsk_status_msg(False, status=2))
-    self._rx(self._speed_msg(30))
-    self._set_prev_torque(0)
-    self.assertTrue(self._tx(self._torque_cmd_msg(4, steer_req=1)))
-    self.safety.set_timer(2_000_000)
-    self.safety.safety_tick()
-    self.assertFalse(self.safety.safety_a.state.acc_main_on)
-    self.assertFalse(self._tx(self._torque_cmd_msg(4, steer_req=1)))
+        self.assertFalse(self._tx(self._torque_cmd_msg(104)))
+        self._rx(self._motor_14_msg(False) if brake else self._gra_acc_01_msg(cancel=False, bus=self.PT_BUS))
+        self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
 
 
 class TestVolkswagenMqbStockSafety(VolkswagenMqbStockMixin, TestVolkswagenMqbSafetyBase):
@@ -424,26 +373,19 @@ class TestVolkswagenMqbLongAebSpoofSafety(VolkswagenMqbLongMixin, TestVolkswagen
     [MSG_HCA_01, 0], [MSG_LDW_02, 0], [MSG_LH_EPS_03, 2],
     [MSG_GRA_ACC_01, 0], [MSG_GRA_ACC_01, 2],
     [MSG_ACC_02, 0], [MSG_ACC_06, 0], [MSG_ACC_07, 0],
-    [MSG_ACC_10, 0], [MSG_ACC_15, 0], [MSG_FWD_RADAR_UDS, 0],
   ]
   FWD_BLACKLISTED_ADDRS = {0: [MSG_LH_EPS_03], 2: [MSG_HCA_01, MSG_LDW_02, MSG_ACC_02, MSG_ACC_06, MSG_ACC_07]}
   RELAY_MALFUNCTION_ADDRS = {0: (MSG_HCA_01, MSG_LDW_02, MSG_ACC_02, MSG_ACC_06, MSG_ACC_07), 2: (MSG_LH_EPS_03,)}
 
-  def test_aeb_spoof_and_uds_tester_present(self):
-    for controls_allowed in (False, True):
-      self.safety.set_controls_allowed(controls_allowed)
-      self.assertTrue(self._tx(self._acc_10_msg(bus=self.PT_BUS)))
-      self.assertTrue(self._tx(self._acc_15_msg(bus=self.PT_BUS)))
-      for wrong_bus in {0, 1, 2} - {self.PT_BUS}:
-        self.assertFalse(self._tx(self._acc_10_msg(bus=wrong_bus)))
-        self.assertFalse(self._tx(self._acc_15_msg(bus=wrong_bus)))
-
-      # 0x757 UDS allows ONLY exact TesterPresent (02 3E 80 00 00 00 00 00) on PT_BUS
-      self.assertTrue(self._tx(libsafety_py.make_CANPacket(MSG_FWD_RADAR_UDS, self.PT_BUS, UDS_TESTER_PRESENT)))
-      self.assertFalse(self._tx(libsafety_py.make_CANPacket(MSG_FWD_RADAR_UDS, self.PT_BUS, b"\x00" * 8)))
-      self.assertFalse(self._tx(libsafety_py.make_CANPacket(MSG_FWD_RADAR_UDS, self.PT_BUS, b"\x03\x28\x03\x01\x00\x00\x00\x00")))
-      self.assertFalse(self._tx(libsafety_py.make_CANPacket(MSG_FWD_RADAR_UDS, self.PT_BUS, b"\x02\x3E\x80\x00\x00\x00\x00")))
-      self.assertFalse(self._tx(libsafety_py.make_CANPacket(MSG_FWD_RADAR_UDS, self.CAM_BUS, UDS_TESTER_PRESENT)))
+  def test_legacy_aeb_flag_cannot_write_factory_radar_messages(self):
+    for allowed in (False, True):
+      self.safety.set_controls_allowed(allowed)
+      for bus in (0, 1, 2):
+        with self.subTest(allowed=allowed, bus=bus):
+          self.assertFalse(self._tx(self._acc_10_msg(bus=bus)))
+          self.assertFalse(self._tx(self._acc_15_msg(bus=bus)))
+          for payload in (bytes(8), UDS_TESTER_PRESENT, UDS_TESTER_PRESENT[:-1]):
+            self.assertFalse(self._tx(libsafety_py.make_CANPacket(MSG_FWD_RADAR_UDS, bus, payload)))
 
 
 class TestVolkswagenMqbBusSwapStockSafety(VolkswagenMqbStockMixin, TestVolkswagenMqbSafetyBase):
@@ -485,7 +427,6 @@ class TestVolkswagenMqbBusSwapAllFlagsSafety(VolkswagenMqbAlkaMixin, VolkswagenM
     [MSG_HCA_01, 2], [MSG_LDW_02, 2], [MSG_LH_EPS_03, 0],
     [MSG_GRA_ACC_01, 0], [MSG_GRA_ACC_01, 2],
     [MSG_ACC_02, 2], [MSG_ACC_06, 2], [MSG_ACC_07, 2],
-    [MSG_ACC_10, 2], [MSG_ACC_15, 2], [MSG_FWD_RADAR_UDS, 2],
   ]
   FWD_BUS_LOOKUP = {0: 2, 1: 2, 2: 0}
   FWD_BLACKLISTED_ADDRS = {
@@ -495,23 +436,24 @@ class TestVolkswagenMqbBusSwapAllFlagsSafety(VolkswagenMqbAlkaMixin, VolkswagenM
   }
   RELAY_MALFUNCTION_ADDRS = {0: (MSG_LH_EPS_03,), 2: (MSG_HCA_01, MSG_LDW_02, MSG_ACC_02, MSG_ACC_06, MSG_ACC_07)}
 
-  def test_swapped_bus1_and_aeb_spoof(self):
+  def test_swapped_bus1_passes_factory_aeb_and_blocks_replacement(self):
     self.assertEqual(2, self.safety.safety_fwd_hook(1, MSG_ACC_10))
     self.assertEqual(2, self.safety.safety_fwd_hook(1, MSG_ACC_15))
     self.assertEqual(-1, self.safety.safety_fwd_hook(1, MSG_ACC_06))
-    self.assertTrue(self._tx(self._acc_10_msg(bus=2)))
-    self.assertTrue(self._tx(self._acc_15_msg(bus=2)))
-    self.assertTrue(self._tx(libsafety_py.make_CANPacket(MSG_FWD_RADAR_UDS, 2, UDS_TESTER_PRESENT)))
+    self.assertFalse(self._tx(self._acc_10_msg(bus=2)))
+    self.assertFalse(self._tx(self._acc_15_msg(bus=2)))
+    self.assertFalse(self._tx(libsafety_py.make_CANPacket(MSG_FWD_RADAR_UDS, 2, UDS_TESTER_PRESENT)))
     self.assertFalse(self._tx(libsafety_py.make_CANPacket(MSG_FWD_RADAR_UDS, 2, b"\x00" * 8)))
 
 
 class TestVolkswagenMqbReleaseBuild(unittest.TestCase):
-  """Verify FLAG_VOLKSWAGEN_LONG_CONTROL and all M1 flags work WITHOUT -DALLOW_DEBUG."""
+  """Production safety must reject experimental commands despite stale flags."""
 
   def test_mqb_flags_without_allow_debug(self):
     libsafety_dir = Path(libsafety_py.libsafety_dir)
     before_os = set(libsafety_dir.glob("*.os"))
     so_path = None
+    rel_safety = None
     try:
       so_path = libsafety_py._build_libsafety(release=True)
       rel_safety = libsafety_py.ffi.dlopen(so_path)
@@ -526,7 +468,7 @@ class TestVolkswagenMqbReleaseBuild(unittest.TestCase):
       self.assertEqual(0, rel_safety.set_safety_hooks(CarParams.SafetyModel.volkswagen, all_non_swap))
       rel_safety.init_tests()
 
-      # Engage controls and verify longitudinal ACC_06, ACC_07, ACC_02, GRA_ACC_01, ACC_10, ACC_15, 0x757 TX
+      # Stock cruise buttons remain available. Radar and longitudinal writes stay blocked.
       rel_safety.set_controls_allowed(1)
       acc_06 = packer.make_can_msg_safety("ACC_06", 0, {"ACC_Sollbeschleunigung_02": 1.5})
       acc_07 = packer.make_can_msg_safety("ACC_07", 0, {"ACC_Sollbeschleunigung_02": -2.5, "ACC_Folgebeschl": 3.02})
@@ -537,26 +479,28 @@ class TestVolkswagenMqbReleaseBuild(unittest.TestCase):
       uds_tp = libsafety_py.make_CANPacket(MSG_FWD_RADAR_UDS, 0, UDS_TESTER_PRESENT)
       uds_bad = libsafety_py.make_CANPacket(MSG_FWD_RADAR_UDS, 0, b"\x00" * 8)
 
-      self.assertTrue(rel_safety.safety_tx_hook(acc_06))
-      self.assertTrue(rel_safety.safety_tx_hook(acc_07))
-      self.assertTrue(rel_safety.safety_tx_hook(acc_02))
+      self.assertFalse(rel_safety.safety_tx_hook(acc_06))
+      self.assertFalse(rel_safety.safety_tx_hook(acc_07))
+      self.assertFalse(rel_safety.safety_tx_hook(acc_02))
       self.assertTrue(rel_safety.safety_tx_hook(gra_01))
-      self.assertTrue(rel_safety.safety_tx_hook(acc_10))
-      self.assertTrue(rel_safety.safety_tx_hook(acc_15))
-      self.assertTrue(rel_safety.safety_tx_hook(uds_tp))
+      self.assertFalse(rel_safety.safety_tx_hook(acc_10))
+      self.assertFalse(rel_safety.safety_tx_hook(acc_15))
+      self.assertFalse(rel_safety.safety_tx_hook(uds_tp))
       self.assertFalse(rel_safety.safety_tx_hook(uds_bad))
 
       # Radar Bus 1 selective forwarding works in release build
       self.assertEqual(0, rel_safety.safety_fwd_hook(1, MSG_ACC_10))
-      self.assertEqual(-1, rel_safety.safety_fwd_hook(1, MSG_ACC_06))
+      self.assertEqual(0, rel_safety.safety_fwd_hook(1, MSG_ACC_06))
 
-      # ALKA works when controls_allowed=0 and TSK_Status=2 + vehicle_moving in release build
+      # Cruise main and motion cannot re-authorize steering.
       rel_safety.set_controls_allowed(0)
       self.assertTrue(rel_safety.safety_rx_hook(packer.make_can_msg_safety("TSK_06", 0, {"TSK_Status": 2})))
       self.assertTrue(rel_safety.safety_rx_hook(packer.make_can_msg_safety("ESP_19", 0, {"ESP_HL_Radgeschw_02": 25})))
       hca_01 = packer.make_can_msg_safety("HCA_01", 0, {"HCA_01_LM_Offset": 4, "HCA_01_Sendestatus": 1})
-      self.assertTrue(rel_safety.safety_tx_hook(hca_01))
+      self.assertFalse(rel_safety.safety_tx_hook(hca_01))
     finally:
+      if rel_safety is not None:
+        libsafety_py.ffi.dlclose(rel_safety)
       if so_path and os.path.exists(so_path):
         os.unlink(so_path)
       for new_os in set(libsafety_dir.glob("*.os")) - before_os:

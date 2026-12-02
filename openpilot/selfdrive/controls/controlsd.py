@@ -34,7 +34,9 @@ EventName = log.OnroadEvent.EventName
 ACTUATOR_FIELDS = tuple(car.CarControl.Actuators.schema.fields.keys())
 TIER3_GRA_MIN_SPEED_MS = 30.0 * CV.KPH_TO_MS
 
-ALKA_DISENGAGE_EVENTS = frozenset({
+Q3_LATERAL_DISABLE_EVENTS = frozenset({
+  EventName.buttonCancel,
+  EventName.pedalPressed,
   EventName.doorOpen,
   EventName.seatbeltNotLatched,
   EventName.reverseGear,
@@ -89,15 +91,9 @@ def _read_int_param(params, key: str, default: int, lo: int, hi: int) -> int:
     return default
 
 
-def compute_alka_lat_active(CP, CS, always_on_lateral_enabled: bool, onroad_events=()) -> bool:
-  """Always-On Lateral (ALKA / MADS, F12) eligibility check.
-
-  Keeps lateral lane centering active whenever AlwaysOnLateral is enabled and
-  CS.cruiseState.available (MQB TSK_Status in {2,3,4,5}) above minSteerSpeed,
-  surviving manual brake/cancel presses while immediately disengaging on stalk
-  main-off, reverse/park/neutral gear, door open, seatbelt unlatched, or faults.
-  """
-  if not always_on_lateral_enabled or CP.passive:
+def q3_lateral_allowed(CP, CS, active: bool, onroad_events=()) -> bool:
+  """Apply Q3 driver and vehicle vetoes to the state machine's engagement decision."""
+  if not active or CP.passive or CS.brakePressed:
     return False
   if not CS.cruiseState.available:
     return False
@@ -110,7 +106,7 @@ def compute_alka_lat_active(CP, CS, always_on_lateral_enabled: bool, onroad_even
   if CS.steerFaultTemporary or CS.steerFaultPermanent:
     return False
   if any(
-    getattr(e.name, "raw", e.name) in ALKA_DISENGAGE_EVENTS
+    getattr(e.name, "raw", e.name) in Q3_LATERAL_DISABLE_EVENTS
     or getattr(e.name, "raw", e.name) == EventName.selfdriveInitializing
     or e.name == EventName.selfdriveInitializing
     or getattr(e, "immediateDisable", False)
@@ -159,7 +155,6 @@ class Controls:
       self.LaC = LatControlTorque(self.CP, self.CI, DT_CTRL)
 
   def _refresh_params(self) -> None:
-    self.always_on_lateral_enabled = _read_bool_param(self.params, "AlwaysOnLateral", True)
     self.v_tsc_enabled = _read_bool_param(self.params, "VisionTurnSpeedControl", True)
     self.curve_profile = _read_int_param(self.params, "AudiQ3CurveProfile", 0, 0, 2)
 
@@ -207,12 +202,12 @@ class Controls:
     CC = car.CarControl.new_message()
     CC.enabled = self.sm['selfdriveState'].enabled
 
-    # Check which actuators can be enabled (F12: AlwaysOnLateral keeps CC.latActive when cruise main available)
-    standstill = abs(CS.vEgo) <= max(self.CP.minSteerSpeed, 0.3) or CS.standstill
-    alka_lat_active = compute_alka_lat_active(self.CP, CS, self.always_on_lateral_enabled, self.sm['onroadEvents'])
-    CC.latActive = (self.sm['selfdriveState'].active or alka_lat_active) and \
-                   not CS.steerFaultTemporary and not CS.steerFaultPermanent and \
-                   (not standstill or self.CP.steerAtStandstill)
+    active = self.sm['selfdriveState'].active
+    if self.CP.carFingerprint == "AUDI_Q3_MK2":
+      CC.latActive = q3_lateral_allowed(self.CP, CS, active, self.sm['onroadEvents'])
+    else:
+      standstill = abs(CS.vEgo) <= max(self.CP.minSteerSpeed, 0.3) or CS.standstill
+      CC.latActive = active and not CS.steerFaultTemporary and not CS.steerFaultPermanent and (not standstill or self.CP.steerAtStandstill)
     CC.longActive = CC.enabled and not any(e.overrideLongitudinal for e in self.sm['onroadEvents']) and self.CP.openpilotLongitudinalControl
 
     actuators = CC.actuators

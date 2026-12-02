@@ -20,27 +20,6 @@ DEFAULT_PROBE_FRAMES = 300
 PHYSICAL_BUSES = (0, 1, 2)
 
 
-def _read_int(params: Any, key: str, default: int, valid: range) -> int:
-  try:
-    val = params.get(key, return_default=True)
-    val = int(val) if val is not None and str(val).strip() != "" else default
-  except (TypeError, ValueError):
-    return default
-  return val if val in valid else default
-
-
-def _read_bool(params: Any, key: str, default: bool) -> bool:
-  try:
-    val = params.get(key, return_default=True)
-  except Exception:
-    return default
-  if val is None:
-    return default
-  if isinstance(val, bool):
-    return val
-  return str(val).strip().lower() in ("1", "true", "yes", "on")
-
-
 class AudiQ3TopologyProbe:
   """Accumulates post-relay CAN bus addresses and persists the classified harness topology."""
 
@@ -85,16 +64,8 @@ class AudiQ3TopologyProbe:
 
   def classify_and_persist(self) -> dict[str, Any]:
     from opendbc.car.volkswagen.harness import classify_mqb_harness
-    from opendbc.car.volkswagen.values import VolkswagenFlags
-
-    harness_mode = _read_int(self.params, "AudiQ3HarnessMode", 0, range(6))
-    uds_opt_in = _read_bool(self.params, "AudiQ3UdsRadarDisableOptIn", False)
-    # Tier 2 is only reached after CarInterface.init() confirmed 0x122 cessation and upgraded CP in place
-    uds_radar_silenced = bool(self.CP.flags & VolkswagenFlags.UDS_RADAR_DISABLE)
-
     bus_addrs = {b: sorted(addrs) for b, addrs in self.bus_addrs.items()}
-    topo = classify_mqb_harness(bus_addrs, harness_mode=harness_mode, uds_opt_in=uds_opt_in,
-                                uds_radar_silenced=uds_radar_silenced)
+    topo = classify_mqb_harness(bus_addrs)
     topo_dict = topo.to_detected_topology_dict(openpilot_longitudinal_enabled=bool(self.CP.openpilotLongitudinalControl))
 
     topo_json = json.dumps(topo_dict, ensure_ascii=False)
@@ -104,10 +75,10 @@ class AudiQ3TopologyProbe:
       # tolerate a JSON-typed registration of the key
       self.params.put("AudiQ3DetectedTopology", topo_dict, block=True)
 
-    cp_tier = 3 if not self.CP.openpilotLongitudinalControl else (2 if uds_radar_silenced else 1)
+    cp_tier = 3 if not self.CP.openpilotLongitudinalControl else 1
     if (topo.longitudinal_tier == 3) != (cp_tier == 3):
       # the fingerprint-time (pre-relay) classification disagrees with the live bus view; the safety
-      # mode is already latched for this drive, so only report it. It takes effect on the next ignition.
+      # mode is already latched for this drive, so only report it. The recorded result is diagnostic only.
       cloudlog.warning(
         f"audi_q3_topology_probe: post-relay topology {topo.topology_id} (tier {topo.longitudinal_tier}) "
         + f"differs from active CarParams tier {cp_tier}"

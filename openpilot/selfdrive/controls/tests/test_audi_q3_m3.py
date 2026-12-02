@@ -20,7 +20,7 @@ from openpilot.common.params import ParamKeyFlag, Params
 from openpilot.selfdrive.car.audi_q3_topology import AudiQ3TopologyProbe
 from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.car.card import Car, TOPOLOGY_PROBE_SETTLE_FRAMES
-from openpilot.selfdrive.controls.controlsd import Controls, TIER3_GRA_MIN_SPEED_MS, compute_alka_lat_active
+from openpilot.selfdrive.controls.controlsd import Controls, TIER3_GRA_MIN_SPEED_MS, q3_lateral_allowed
 from openpilot.selfdrive.controls.lib.auto_overtake import AutoOvertakeController, evaluate_vision_lane_clearance
 from openpilot.selfdrive.controls.lib.curve_speed import compute_curve_target_speed
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
@@ -306,24 +306,28 @@ class TestAudiQ3M3(unittest.TestCase):
     self.assertLess(planner.output_a_target, -0.5)
 
   # ---- F12: Always-On Lateral (ALKA / MADS) ----
-  def test_f12_alka_survives_brake_cancel_and_disengages_on_safety_faults(self) -> None:
+  def test_q3_lateral_requires_engagement_and_yields_to_brake_cancel(self) -> None:
     CP = _make_audi_q3_cp(op_long=True)
     cs = car.CarState(vEgo=15.0, standstill=False, brakePressed=True, gearShifter=GearShifter.drive)
     cs.cruiseState.available = True
     cs.cruiseState.enabled = False
 
-    # Survives brakePressed & pedalPressed / buttonCancel events
+    # Brake and cancellation each veto steering, even before the state update arrives.
     cancel_evt = log.OnroadEvent.new_message(name=EventName.buttonCancel)
     pedal_evt = log.OnroadEvent.new_message(name=EventName.pedalPressed)
-    self.assertTrue(compute_alka_lat_active(CP, cs, True, [cancel_evt, pedal_evt]))
+    self.assertFalse(q3_lateral_allowed(CP, cs, True, []))
+    cs.brakePressed = False
+    self.assertTrue(q3_lateral_allowed(CP, cs, True, []))
+    for event in (cancel_evt, pedal_evt):
+      self.assertFalse(q3_lateral_allowed(CP, cs, True, [event]))
 
-    # Disabled when AlwaysOnLateral param is False
-    self.assertFalse(compute_alka_lat_active(CP, cs, False, []))
+    # Releasing the brake cannot reactivate a disengaged state machine.
+    self.assertFalse(q3_lateral_allowed(CP, cs, False, []))
 
     # Immediate disengage on stalk main-off
     cs_main_off = cs.as_reader().as_builder()
     cs_main_off.cruiseState.available = False
-    self.assertFalse(compute_alka_lat_active(CP, cs_main_off, True, []))
+    self.assertFalse(q3_lateral_allowed(CP, cs_main_off, True, []))
 
     # Immediate disengage on reverse, door open, seatbelt unlatched, standstill
     for field, val in [
@@ -335,7 +339,7 @@ class TestAudiQ3M3(unittest.TestCase):
     ]:
       cs_bad = cs.as_reader().as_builder()
       setattr(cs_bad, field, val)
-      self.assertFalse(compute_alka_lat_active(CP, cs_bad, True, []), f"ALKA failed to disengage on {field}={val}")
+      self.assertFalse(q3_lateral_allowed(CP, cs_bad, True, []), f"ALKA failed to disengage on {field}={val}")
 
   # ---- F17: Highway 100-130 km/h Automatic Braking ----
   def test_f17_highway_high_speed_automatic_braking(self) -> None:
@@ -553,18 +557,19 @@ class TestAudiQ3M3(unittest.TestCase):
     self.assertEqual(dh.desire, log.Desire.none)
     self.assertEqual(dh.lane_change_state, log.LaneChangeState.off)
 
-  def test_fix2_alka_rejects_critical_fault_and_init_events_while_preserving_f12(self) -> None:
+  def test_q3_lateral_rejects_faults_initialization_and_driver_disengagement(self) -> None:
     CP = _make_audi_q3_cp(op_long=True)
     cs = car.CarState(vEgo=18.0, standstill=False, brakePressed=True, gearShifter=GearShifter.drive)
     cs.cruiseState.available = True
     cs.cruiseState.enabled = False
 
     ev = Events()
-    # F12 survival: buttonCancel and pedalPressed keep lat_active=True
+    cs.brakePressed = False
+    self.assertTrue(q3_lateral_allowed(CP, cs, True, []))
     for ok_event in (EventName.buttonCancel, EventName.pedalPressed):
       ev.clear()
       ev.add(ok_event)
-      self.assertTrue(compute_alka_lat_active(CP, cs, True, ev.to_msg()), f"ALKA wrongly disengaged on {ok_event}")
+      self.assertFalse(q3_lateral_allowed(CP, cs, True, ev.to_msg()), str(ok_event))
 
     # Critical faults, init, and ALKA_DISENGAGE_EVENTS (as real Cap'n Proto OnroadEvent messages) MUST return False
     for bad_event in (
@@ -578,7 +583,7 @@ class TestAudiQ3M3(unittest.TestCase):
     ):
       ev.clear()
       ev.add(bad_event)
-      self.assertFalse(compute_alka_lat_active(CP, cs, True, ev.to_msg()), f"ALKA failed to disengage on {bad_event}")
+      self.assertFalse(q3_lateral_allowed(CP, cs, True, ev.to_msg()), f"ALKA failed to disengage on {bad_event}")
 
   def test_fix3_overtake_accel_boost_never_weakens_braking_during_lane_change(self) -> None:
     CP = _make_audi_q3_cp(op_long=True)

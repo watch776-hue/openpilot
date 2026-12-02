@@ -50,7 +50,6 @@ class CarState(CarStateBase):
     self.mqb_safety_rx_healthy = False
     self.pcm_controls_allowed = False
     self.panda_op_controls_allowed = True
-    self.panda_alka_allowed = False
     self._op_disengaged_latch = False
     self._pcm_acc_main_on = False
     self._pcm_vehicle_moving = False
@@ -186,7 +185,6 @@ class CarState(CarStateBase):
       self._op_disengaged_latch = True
       self._pcm_acc_main_on = False
 
-    self.panda_alka_allowed = bool(self.mqb_safety_rx_healthy and self._pcm_acc_main_on and self._pcm_vehicle_moving)
     self.panda_op_controls_allowed = bool(
       self.mqb_safety_rx_healthy and self._pcm_acc_main_on and not self._op_disengaged_latch
     )
@@ -439,7 +437,6 @@ class CarState(CarStateBase):
       self._pcm_acc_main_on = cruise_available
       self._pcm_vehicle_moving = vehicle_moving
       self.mqb_safety_rx_healthy = not bool(ret.accFaulted)
-      self.panda_alka_allowed = bool(self.mqb_safety_rx_healthy and cruise_available and vehicle_moving)
       self.panda_op_controls_allowed = bool(
         self.mqb_safety_rx_healthy and cruise_available and not self._op_disengaged_latch
       )
@@ -455,13 +452,6 @@ class CarState(CarStateBase):
     if (not raw_tracked or self._pcm_can_valid_seen) and not ret.cruiseState.available:
       self._op_disengaged_latch = True
       self.panda_op_controls_allowed = False
-    if (
-      ((not raw_tracked or self._pcm_can_valid_seen) and not ret.cruiseState.available)
-      or (self._pcm_can_valid_seen and ret.vEgoRaw <= 0)
-      or self.uds_radar_reawakened
-    ):
-      self.panda_alka_allowed = False
-
     ret.buttonEvents = self.create_button_events(pt_cp, self.CCP.BUTTONS)
 
     ret.lowSpeedAlert = self.update_low_speed_alert(ret.vEgo)

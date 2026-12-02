@@ -4,10 +4,6 @@
 #include "opendbc/safety/declarations.h"
 #include "opendbc/safety/modes/volkswagen_common.h"
 
-#define MSG_ACC_10           0x117U   // TX by OP (Tier 2 AEB spoof) or forwarded from radar, FCW/AEB control
-#define MSG_ACC_15           0x2A9U   // TX by OP (Tier 2 AEB spoof) or forwarded from radar, FCW/AEB HUD
-#define MSG_FWD_RADAR_UDS    0x757U   // TX by OP (Tier 2 UDS TesterPresent keepalive to J428 radar)
-
 // Transmit of GRA_ACC_01 is allowed on bus 0 and 2 to keep compatibility with gateway and camera integration
 // MSG_LH_EPS_03: openpilot needs to replace apparent driver steering input torque to pacify VW Emergency Assist
 #define VOLKSWAGEN_MQB_STOCK_TX_MSGS_GEN(pt_bus, cam_bus) \
@@ -23,12 +19,6 @@
   {MSG_ACC_06, (pt_bus), 8, .check_relay = true}, \
   {MSG_ACC_07, (pt_bus), 8, .check_relay = true},
 
-#define VOLKSWAGEN_MQB_LONG_AEB_TX_MSGS_GEN(pt_bus, cam_bus) \
-  VOLKSWAGEN_MQB_LONG_TX_MSGS_GEN((pt_bus), (cam_bus)) \
-  {MSG_ACC_10, (pt_bus), 8, .check_relay = false}, \
-  {MSG_ACC_15, (pt_bus), 8, .check_relay = false}, \
-  {MSG_FWD_RADAR_UDS, (pt_bus), 8, .check_relay = false},
-
 #define VOLKSWAGEN_MQB_RX_CHECKS_GEN(pt_bus) \
   {.msg = {{MSG_ESP_19, (pt_bus), 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
   {.msg = {{MSG_LH_EPS_03, (pt_bus), 8, 100U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
@@ -39,17 +29,15 @@
   {.msg = {{MSG_GRA_ACC_01, (pt_bus), 8, 33U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
 
 static safety_config volkswagen_mqb_init(uint16_t param) {
-  const uint16_t FLAG_VOLKSWAGEN_ALWAYS_ON_LATERAL = 2U;
   const uint16_t FLAG_VOLKSWAGEN_RADAR_BUS1 = 4U;
-  const uint16_t FLAG_VOLKSWAGEN_AEB_SPOOF = 8U;
   const uint16_t FLAG_VOLKSWAGEN_BUS_SWAP = 16U;
 
   volkswagen_common_init();
 
+#ifdef ALLOW_DEBUG
   safety_setup.volkswagen_longitudinal = GET_FLAG(param, FLAG_VOLKSWAGEN_LONG_CONTROL);
-  safety_setup.volkswagen_always_on_lateral = GET_FLAG(param, FLAG_VOLKSWAGEN_ALWAYS_ON_LATERAL);
+#endif
   safety_setup.volkswagen_radar_bus1 = GET_FLAG(param, FLAG_VOLKSWAGEN_RADAR_BUS1);
-  safety_setup.volkswagen_aeb_spoof = safety_setup.volkswagen_longitudinal && GET_FLAG(param, FLAG_VOLKSWAGEN_AEB_SPOOF);
   safety_setup.volkswagen_bus_swap = GET_FLAG(param, FLAG_VOLKSWAGEN_BUS_SWAP);
 
   safety_config ret;
@@ -58,12 +46,7 @@ static safety_config volkswagen_mqb_init(uint16_t param) {
       VOLKSWAGEN_MQB_RX_CHECKS_GEN(2)
     };
     SET_RX_CHECKS(volkswagen_mqb_swapped_rx_checks, ret);
-    if (safety_setup.volkswagen_aeb_spoof) {
-      static const CanMsg VOLKSWAGEN_MQB_SWAPPED_LONG_AEB_TX_MSGS[] = {
-        VOLKSWAGEN_MQB_LONG_AEB_TX_MSGS_GEN(2, 0)
-      };
-      SET_TX_MSGS(VOLKSWAGEN_MQB_SWAPPED_LONG_AEB_TX_MSGS, ret);
-    } else if (safety_setup.volkswagen_longitudinal) {
+    if (safety_setup.volkswagen_longitudinal) {
       static const CanMsg VOLKSWAGEN_MQB_SWAPPED_LONG_TX_MSGS[] = {
         VOLKSWAGEN_MQB_LONG_TX_MSGS_GEN(2, 0)
       };
@@ -80,12 +63,7 @@ static safety_config volkswagen_mqb_init(uint16_t param) {
       VOLKSWAGEN_MQB_RX_CHECKS_GEN(0)
     };
     SET_RX_CHECKS(volkswagen_mqb_rx_checks, ret);
-    if (safety_setup.volkswagen_aeb_spoof) {
-      static const CanMsg VOLKSWAGEN_MQB_LONG_AEB_TX_MSGS[] = {
-        VOLKSWAGEN_MQB_LONG_AEB_TX_MSGS_GEN(0, 2)
-      };
-      SET_TX_MSGS(VOLKSWAGEN_MQB_LONG_AEB_TX_MSGS, ret);
-    } else if (safety_setup.volkswagen_longitudinal) {
+    if (safety_setup.volkswagen_longitudinal) {
       static const CanMsg VOLKSWAGEN_MQB_LONG_TX_MSGS[] = {
         VOLKSWAGEN_MQB_LONG_TX_MSGS_GEN(0, 2)
       };
@@ -187,10 +165,8 @@ static bool volkswagen_mqb_tx_hook(const CANPacket_t *msg) {
   if (msg->addr == MSG_HCA_01) {
     int desired_torque = volkswagen_mlb_mqb_steering_control_torque(msg);
     bool steer_req = GET_BIT(msg, 30U);
-    bool alka_allowed = safety_setup.volkswagen_always_on_lateral && safety.acc_main_on && safety.vehicle_moving;
-    bool lat_allowed = safety.controls_allowed || alka_allowed;
 
-    if (steer_torque_cmd_checks_lat_allowed(desired_torque, steer_req, VOLKSWAGEN_MQB_STEERING_LIMITS, lat_allowed)) {
+    if (steer_torque_cmd_checks(desired_torque, steer_req, VOLKSWAGEN_MQB_STEERING_LIMITS)) {
       tx = false;
     }
   }
@@ -225,13 +201,6 @@ static bool volkswagen_mqb_tx_hook(const CANPacket_t *msg) {
   if ((msg->addr == MSG_GRA_ACC_01) && !safety.controls_allowed) {
     // disallow resume and set: bits 16 and 19
     if ((msg->data[2] & 0x9U) != 0U) {
-      tx = false;
-    }
-  }
-
-  // UDS: Only tester present ("\x02\x3E\x80\x00\x00\x00\x00\x00") allowed on radar diagnostics address
-  if (msg->addr == MSG_FWD_RADAR_UDS) {
-    if (GET_BYTES_64_LE(msg, 0, 8) != 0x0000000000803E02ULL) {
       tx = false;
     }
   }

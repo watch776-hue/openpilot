@@ -12,7 +12,7 @@ import numpy as np
 from opendbc.can import CANPacker, CANParser
 from opendbc.car import DT_CTRL, gen_empty_fingerprint, structs
 from opendbc.car.can_definitions import CanData
-from opendbc.car.car_helpers import fingerprint as run_fingerprint, get_car, resolve_car_selected
+from opendbc.car.car_helpers import fingerprint as run_fingerprint, get_car
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.disable_ecu import disable_ecu
 from opendbc.car.volkswagen import mqbcan
@@ -208,6 +208,34 @@ class TestAudiQ3HarnessTopologyEngine(unittest.TestCase):
   PT_BASE = [0x040, 0x086, 0x09F, 0x0AD, 0x0B2, 0x0FD, 0x106, 0x120, 0x121, 0x12B, 0x3BE]
   CAM_BASE = [0x126, 0x397]
   RADAR_BASE = [0x117, 0x122, 0x12E, 0x2A9, 0x30C]
+
+  def test_release_preserves_radar_in_legacy_configurations(self):
+    for mode in AudiQ3HarnessMode:
+      settings = {"AUDI_Q3_HARNESS_MODE": str(int(mode)), "AUDI_Q3_UDS_OPT_IN": "1", "AUDI_Q3_UDS_SILENCED": "1"}
+      with patch.dict(os.environ, settings):
+        for radar_bus in (None, 0, 1, 2):
+          for alpha_long in (False, True):
+            with self.subTest(mode=mode, radar_bus=radar_bus, alpha_long=alpha_long):
+              fp = gen_empty_fingerprint()
+              fp[0].update(dict.fromkeys(self.PT_BASE, 8))
+              fp[2].update(dict.fromkeys(self.CAM_BASE, 8))
+              if radar_bus is not None:
+                fp[radar_bus].update(dict.fromkeys(self.RADAR_BASE, 8))
+              cp = CarInterface.get_params(CAR.AUDI_Q3_MK2, fp, [], alpha_long, True, False)
+              self.assertFalse(cp.openpilotLongitudinalControl)
+              self.assertFalse(cp.flags & VolkswagenFlags.UDS_RADAR_DISABLE)
+              forbidden = VolkswagenSafetyFlags.LONG_CONTROL | VolkswagenSafetyFlags.AEB_SPOOF | VolkswagenSafetyFlags.ALWAYS_ON_LATERAL
+              self.assertFalse(cp.safetyConfigs[-1].safetyParam & forbidden)
+              if radar_bus is None:
+                self.assertTrue(cp.dashcamOnly)
+
+              # Even a cached CP containing the retired flags cannot silence the radar.
+              cp.flags |= int(VolkswagenFlags.UDS_RADAR_DISABLE)
+              cp.safetyConfigs[-1].safetyParam |= int(forbidden)
+              def no_bus_io(*args, **kwargs):
+                self.fail("Unexpected bus I/O during Q3 startup or shutdown")
+              CarInterface.init(cp, no_bus_io, no_bus_io)
+              CarInterface.deinit(cp, no_bus_io, no_bus_io)
 
   def test_auto_classify_all_six_topologies(self):
     # T1: Camera-only harness (0x122 on Bus 0) -> safe Tier 3 fallback by default
@@ -1639,11 +1667,6 @@ class TestAudiQ3LateralBsmFingerprinting(unittest.TestCase):
       bad_matches = match_fw_to_car_fuzzy({(0x757, None): {b"\xf1\x877H9907572AA\xf1\x890396"}}, vin, FW_VERSIONS)
       self.assertEqual(bad_matches, set())
 
-    # CarSelected / ForceCarRecognition resolution & get_car integration
-    self.assertEqual(resolve_car_selected("AUDI_Q3_MK2"), "AUDI_Q3_MK2")
-    self.assertEqual(resolve_car_selected("Audi Q3 2019-24"), "AUDI_Q3_MK2")
-    self.assertEqual(resolve_car_selected("UNKNOWN_CAR_MODEL"), "")
-
     with tempfile.TemporaryDirectory() as tmp_params:
       key_dir = Path(tmp_params) / "d"
       key_dir.mkdir(parents=True, exist_ok=True)
@@ -1660,20 +1683,18 @@ class TestAudiQ3LateralBsmFingerprinting(unittest.TestCase):
 
       with patch.dict(os.environ, {"PARAMS_ROOT": tmp_params, "SKIP_FW_QUERY": "1"}):
         cand, _, _, _, source, _ = run_fingerprint(fake_recv, lambda msgs: None, lambda obd: None, None)
-        self.assertEqual(cand, "AUDI_Q3_MK2")
-        self.assertEqual(source, structs.CarParams.FingerprintSource.fixed)
+        self.assertNotEqual(source, structs.CarParams.FingerprintSource.fixed)
 
         calls = 0
         ci = get_car(fake_recv, lambda msgs: None, lambda obd: None, alpha_long_allowed=True, is_release=True)
-        self.assertEqual(ci.CP.carFingerprint, "AUDI_Q3_MK2")
-        self.assertTrue(ci.CP.openpilotLongitudinalControl)
-        self.assertFalse(ci.CP.fuzzyFingerprint)
+        self.assertNotEqual(ci.CP.fingerprintSource, structs.CarParams.FingerprintSource.fixed)
 
-      # Defect #7: CarSelected (FingerprintSource.fixed) overriding a fuzzy FW match MUST reset exact_match = True
+      # A persisted menu selection cannot turn a fuzzy FW match into an exact one.
       cached = structs.CarParams()
       cached.brand = "volkswagen"
       cached.carVin = "WA1ZZZF3X00000001"
       fw_entry = structs.CarParams.CarFw()
+      fw_entry.brand = "volkswagen"
       fw_entry.ecu = structs.CarParams.Ecu.fwdRadar
       fw_entry.address = 0x757
       fw_entry.fwVersion = b"\xf1\x872Q0907572AM\xf1\x890512"
@@ -1686,8 +1707,8 @@ class TestAudiQ3LateralBsmFingerprinting(unittest.TestCase):
           fake_recv, lambda msgs: None, lambda obd: None, cached.as_reader()
         )
         self.assertEqual(cand_fw, "AUDI_Q3_MK2")
-        self.assertEqual(src_fw, structs.CarParams.FingerprintSource.fixed)
-        self.assertTrue(exact_fw)
+        self.assertEqual(src_fw, structs.CarParams.FingerprintSource.fw)
+        self.assertFalse(exact_fw)
 
         calls = 0
         ci_fixed = get_car(
@@ -1698,8 +1719,8 @@ class TestAudiQ3LateralBsmFingerprinting(unittest.TestCase):
           is_release=True,
           cached_params=cached.as_reader(),
         )
-        self.assertEqual(ci_fixed.CP.fingerprintSource, structs.CarParams.FingerprintSource.fixed)
-        self.assertFalse(ci_fixed.CP.fuzzyFingerprint)
+        self.assertEqual(ci_fixed.CP.fingerprintSource, structs.CarParams.FingerprintSource.fw)
+        self.assertTrue(ci_fixed.CP.fuzzyFingerprint)
 
 
 class TestAudiQ3LargeTurnEpsAntiFault(unittest.TestCase):

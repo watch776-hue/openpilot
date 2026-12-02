@@ -24,9 +24,7 @@
 
 static void volkswagen_common_init(void) {
   safety_setup.volkswagen_longitudinal = false;
-  safety_setup.volkswagen_always_on_lateral = false;
   safety_setup.volkswagen_radar_bus1 = false;
-  safety_setup.volkswagen_aeb_spoof = false;
   safety_setup.volkswagen_bus_swap = false;
   return;
 }
