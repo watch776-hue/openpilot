@@ -42,15 +42,12 @@ class CarState(CarStateBase):
     self.gra_stock_values = {"COUNTER": 0}
     self.klr_stock_values = {}
     self.acc_type = 2 if (CP.openpilotLongitudinalControl or CP.carFingerprint == CAR.AUDI_Q3_MK2) else 0
-    self._radar_was_none = self.CAN.radar is None
-    self._acc_06_baseline_last_ts = -1
-    self._acc_06_baseline_first_seen = 0
-    self._acc_06_pt_collision_count = 0
     self.uds_radar_reawakened = False
+    self.q3_radar_ready = False
     self.mqb_safety_rx_healthy = False
     self.pcm_controls_allowed = False
-    self.panda_op_controls_allowed = True
-    self._op_disengaged_latch = False
+    self.panda_op_controls_allowed = False
+    self._op_disengaged_latch = True
     self._pcm_acc_main_on = False
     self._pcm_vehicle_moving = False
     self._pcm_cruise_engaged_prev = False
@@ -306,7 +303,12 @@ class CarState(CarStateBase):
       cam_cp if can_bus.bsm == can_bus.cam else
       ext_cp
     )
-    swa_01 = self._get_fresh_msg_vl((preferred_bsm_cp, pt_cp, alt_cp, cam_cp), "SWA_01")
+    if self.CP.carFingerprint == CAR.AUDI_Q3_MK2:
+      # SWA_01 normally arrives at 20 Hz; older data or a message on another bus cannot establish clearance.
+      swa_01 = None if can_bus.bsm is None else self._get_fresh_msg_vl((preferred_bsm_cp,), "SWA_01", max_age_nanos=500_000_000)
+      ret.blindspotDataFresh = swa_01 is not None
+    else:
+      swa_01 = self._get_fresh_msg_vl((preferred_bsm_cp, pt_cp, alt_cp, cam_cp), "SWA_01")
     if swa_01 is not None and ((self.CP.flags & VolkswagenFlags.HAS_BSM) or self.CP.carFingerprint == CAR.AUDI_Q3_MK2):
       # Infostufe: BSM LED on, Warnung: BSM LED flashing
       ret.leftBlindspot = bool(swa_01["SWA_Infostufe_SWA_li"]) or bool(swa_01["SWA_Warnung_SWA_li"])
@@ -319,35 +321,7 @@ class CarState(CarStateBase):
       self.acc_type = 2
       acc_limiter_mode = False
       cruise_speed_kph = 0.0
-      acc_06_state = pt_cp.message_states.get(0x122)
-      if acc_06_state is not None:
-        has_new_ts = bool(acc_06_state.timestamps) and acc_06_state.timestamps[-1] > self._acc_06_baseline_last_ts
-        has_new_first_seen = (
-          acc_06_state.first_seen_nanos > self._acc_06_baseline_first_seen
-          and (self._radar_was_none or self._acc_06_baseline_last_ts < 0)
-        )
-        if has_new_ts or acc_06_state.counter_fail > 0 or has_new_first_seen:
-          self.uds_radar_reawakened = True
-        # Prevent rogue/static 0x122 frames from tripping counter_fail >= MAX_BAD_COUNTER and masking accFaulted with canError
-        acc_06_state.counter_fail = 0
     else:
-      self._radar_was_none = False
-      acc_06_pt_state = pt_cp.message_states.get(0x122)
-      if acc_06_pt_state is not None:
-        if (
-          self.CP.openpilotLongitudinalControl
-          and can_bus.radar != can_bus.pt
-          and acc_06_pt_state.timestamps
-          and self._acc_06_baseline_last_ts >= 0
-          and acc_06_pt_state.timestamps[-1] > self._acc_06_baseline_last_ts
-        ):
-          self._acc_06_pt_collision_count += 1
-          if self._acc_06_pt_collision_count >= 5:
-            self.uds_radar_reawakened = True
-        if acc_06_pt_state.timestamps:
-          self._acc_06_baseline_last_ts = acc_06_pt_state.timestamps[-1]
-        self._acc_06_baseline_first_seen = acc_06_pt_state.first_seen_nanos
-        acc_06_pt_state.counter_fail = 0
       preferred_radar_cp = (
         alt_cp if (alt_cp is not None and can_bus.radar == can_bus.alt) else
         cam_cp if can_bus.radar == can_bus.cam else
@@ -355,7 +329,12 @@ class CarState(CarStateBase):
       )
       radar_parsers = (preferred_radar_cp, ext_cp, cam_cp, alt_cp, pt_cp)
 
-      acc_10 = self._get_fresh_msg_vl(radar_parsers, "ACC_10")
+      if self.CP.carFingerprint == CAR.AUDI_Q3_MK2:
+        # ACC_10 runs at 50 Hz. Ten missed messages is the parser's normal timeout.
+        acc_10 = self._get_fresh_msg_vl((preferred_radar_cp,), "ACC_10", max_age_nanos=200_000_000)
+        self.q3_radar_ready = acc_10 is not None
+      else:
+        acc_10 = self._get_fresh_msg_vl(radar_parsers, "ACC_10")
       if acc_10 is not None:
         ret.stockFcw = bool(acc_10["AWV2_Freigabe"])
         ret.stockAeb = bool(acc_10["ANB_Teilbremsung_Freigabe"]) or bool(acc_10["ANB_Zielbremsung_Freigabe"])

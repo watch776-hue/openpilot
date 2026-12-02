@@ -6,7 +6,7 @@ from opendbc.car.lateral import apply_driver_steer_torque_limits
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.volkswagen import mebcan, mlbcan, mqbcan, pqcan
-from opendbc.car.volkswagen.values import CanBus, CarControllerParams, VolkswagenFlags
+from opendbc.car.volkswagen.values import CAR, CanBus, CarControllerParams, VolkswagenFlags, VolkswagenSafetyFlags
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
@@ -92,6 +92,13 @@ class CarController(CarControllerBase):
     super().__init__(dbc_names, CP)
     self.CCP = CarControllerParams(CP)
     self.CAN = CanBus(CP)
+    self.is_q3 = CP.carFingerprint == CAR.AUDI_Q3_MK2
+    # Older Q3 profiles may contain takeover modes that the current fingerprinting path never selects.
+    retired_safety_flags = VolkswagenSafetyFlags.ALWAYS_ON_LATERAL | VolkswagenSafetyFlags.AEB_SPOOF
+    self.retired_q3_profile = self.is_q3 and (
+      bool(CP.flags & (VolkswagenFlags.UDS_RADAR_DISABLE | VolkswagenFlags.RADARLESS))
+      or any(cfg.safetyParam & retired_safety_flags for cfg in CP.safetyConfigs)
+    )
     self.packer_pt = CANPacker(dbc_names[Bus.pt])
     self.aeb_available = not CP.flags & VolkswagenFlags.PQ
 
@@ -119,6 +126,9 @@ class CarController(CarControllerBase):
     self.hca_mitigation = HCAMitigation(self.CCP)
 
   def update(self, CC, CS, now_nanos):
+    if self.is_q3 and (self.retired_q3_profile or self.CP.passive or self.CP.dashcamOnly):
+      return structs.CarControl.Actuators(), []
+
     actuators = CC.actuators
     hud_control = CC.hudControl
     can_sends = []
@@ -127,11 +137,15 @@ class CarController(CarControllerBase):
     uds_radar_reawakened = bool(getattr(CS, "uds_radar_reawakened", False))
     op_long_allowed = bool(self.CP.openpilotLongitudinalControl and not uds_radar_reawakened)
     is_mqb_platform = not bool(self.CP.flags & (VolkswagenFlags.PQ | VolkswagenFlags.MLB | VolkswagenFlags.MEB))
-    mqb_safety_rx_healthy = bool(getattr(CS, "mqb_safety_rx_healthy", True)) if is_mqb_platform else True
-    panda_op_controls_allowed = bool(getattr(CS, "panda_op_controls_allowed", True)) if is_mqb_platform else True
+    mqb_safety_rx_healthy = bool(getattr(CS, "mqb_safety_rx_healthy", False)) if is_mqb_platform else True
+    panda_op_controls_allowed = bool(getattr(CS, "panda_op_controls_allowed", False)) if is_mqb_platform else True
     raw_gas_pressed = bool(CS.out.gasPressed or (is_mqb_platform and getattr(CS, "_pcm_gas_pressed", False)))
+    radar_clear = not self.is_q3 or (CS.q3_radar_ready and not CS.out.stockAeb)
+    mqb_driver_enabled = CC.enabled and not CC.cruiseControl.cancel
     mqb_effective_long_active = bool(
-      CC.longActive
+      mqb_driver_enabled
+      and radar_clear
+      and CC.longActive
       and not raw_gas_pressed
       and not CS.out.brakePressed
       and CS.out.cruiseState.available
@@ -205,7 +219,7 @@ class CarController(CarControllerBase):
             )
           )
         )
-        mqb_lat_allowed = not is_mqb or (CC.enabled and not CS.out.brakePressed and mqb_controls_lat_allowed)
+        mqb_lat_allowed = not is_mqb or (mqb_driver_enabled and not CS.out.brakePressed and mqb_controls_lat_allowed)
 
         if CC.latActive and mqb_lat_allowed:
           if is_mqb:
@@ -365,7 +379,8 @@ class CarController(CarControllerBase):
     gra_send_ready = self.CP.pcmCruise and (gra_counter != self.gra_acc_counter_last)
     pcm_controls_allowed = bool(getattr(CS, "pcm_controls_allowed", False)) if is_mqb_platform else True
     resume_allowed = bool(
-      pcm_controls_allowed
+      radar_clear
+      and pcm_controls_allowed
       and mqb_safety_rx_healthy
       and CC.enabled
       and CS.out.cruiseState.enabled

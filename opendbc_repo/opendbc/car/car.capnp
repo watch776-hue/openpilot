@@ -223,6 +223,7 @@ struct CarState {
   seatbeltUnlatched @25 :Bool;  # driver seatbelt
 
   # blindspot sensors
+  blindspotDataFresh @62 :Bool;  # A current blind-spot message was received on the identified sensor bus.
   leftBlindspot @33 :Bool;  # Is there something blocking the left lane change
   rightBlindspot @34 :Bool; # Is there something blocking the right lane change
 

@@ -331,16 +331,11 @@ class CarInterface(CarInterfaceBase):
     if is_mqb:
       self.CS.update_mqb_pcm_from_raw_packets(can_packets)
 
-    if CanBus(self.CP).radar is None:
-      pt_bus = CanBus(self.CP).pt
-      entries = can_packets if (can_packets and isinstance(can_packets[0], (list, tuple))) else ([can_packets] if can_packets else [])
-      for entry in entries:
-        frames = entry[1] if len(entry) >= 2 else ()
-        for msg in frames:
-          addr, _, src = msg
-          if src == pt_bus and addr == RADAR_ACC_06_ADDR:
-            self.CS.uds_radar_reawakened = True
-            break
+    bus = self.CS.CAN
+    if bus.radar is None or (self.CP.openpilotLongitudinalControl and bus.radar != bus.pt):
+      # A physical radar sending ACC control on our output bus owns that bus for this drive.
+      if any(src == bus.pt and addr == RADAR_ACC_06_ADDR for _, frames in can_packets for addr, _, src in frames):
+        self.CS.uds_radar_reawakened = True
 
     ret = super().update(can_packets)
     if is_mqb:

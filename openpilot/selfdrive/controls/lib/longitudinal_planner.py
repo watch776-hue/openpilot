@@ -10,7 +10,7 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
-from openpilot.selfdrive.controls.lib.auto_overtake import AutoOvertakeController, evaluate_vision_lane_clearance
+from openpilot.selfdrive.controls.lib.auto_overtake import AutoOvertakeController, evaluate_vision_lane_clearance, maneuver_inputs_ready
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed, compute_curve_target_speed
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
@@ -345,8 +345,10 @@ class LongitudinalPlanner:
       candidates.append((output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e))
 
     # F18: Turn-by-Turn predictive ramp/turn kinematic deceleration
+    maneuver_ready = maneuver_inputs_ready(self.CP, CS)
     self.nav_plan = self.turn_by_turn.update(
       v_ego,
+      maneuver_ready=maneuver_ready,
       left_blindspot=bool(CS.leftBlindspot),
       right_blindspot=bool(CS.rightBlindspot),
       steering_pressed=bool(CS.steeringPressed),
@@ -369,7 +371,7 @@ class LongitudinalPlanner:
       right_blindspot=bool(CS.rightBlindspot),
       left_lane_safe=evaluate_vision_lane_clearance(model, "left"),
       right_lane_safe=evaluate_vision_lane_clearance(model, "right"),
-      lateral_active=not reset_state,
+      lateral_active=not reset_state and maneuver_ready,
       steering_pressed=bool(CS.steeringPressed),
       brake_pressed=bool(CS.brakePressed),
     )

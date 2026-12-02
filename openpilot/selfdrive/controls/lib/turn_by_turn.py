@@ -190,7 +190,7 @@ def _noop(hud: str = "") -> NavPlanResult:
 
 
 def compute_nav_plan(maneuver: Mapping[str, Any] | None, v_ego: float, left_blindspot: bool = False,
-                     right_blindspot: bool = False, steering_pressed: bool = False) -> NavPlanResult:
+                     right_blindspot: bool = False, steering_pressed: bool = False, maneuver_ready: bool = True) -> NavPlanResult:
   m = parse_maneuver(maneuver)
   if m is None:
     return _noop()
@@ -237,6 +237,8 @@ def compute_nav_plan(maneuver: Mapping[str, Any] | None, v_ego: float, left_blin
     else:
       desire = "laneChangeLeft" if side == "left" else "laneChangeRight"
 
+  if not maneuver_ready:
+    desire = "none"
   driver_override = bool(steering_pressed) and desire != "none"
   if driver_override:
     desire = "none"
@@ -251,7 +253,9 @@ def compute_nav_plan(maneuver: Mapping[str, Any] | None, v_ego: float, left_blin
     hud += f"・{where}"
   if v_man is not None and a_target < 0.0:
     hud += f"，減速至 {v_man * 3.6:.0f} km/h"
-  if blocked_by_bsm:
+  if not maneuver_ready:
+    hud += "，暫緩變換車道"
+  elif blocked_by_bsm:
     hud += f"，{'左' if side == 'left' else '右'}後方盲點有車，暫緩變換車道"
   if driver_override:
     hud += "，駕駛轉向接管中"
@@ -307,7 +311,7 @@ class TurnByTurnController:
 
   def update(self, v_ego: float, left_blindspot: bool = False, right_blindspot: bool = False,
              steering_pressed: bool = False, maneuver: Any = _FROM_PARAMS, enabled: bool | None = None,
-             dt: float | None = None) -> NavPlanResult:
+             dt: float | None = None, maneuver_ready: bool = True) -> NavPlanResult:
     step_dt = max(_f(self.dt if dt is None else dt, self.dt), 0.0)
     if enabled is None or maneuver is _FROM_PARAMS:
       self._refresh_params()
@@ -326,6 +330,6 @@ class TurnByTurnController:
       self._active_key = key
       self._travelled = 0.0
     m = dict(m, distance_m=m["distance_m"] - self._travelled)
-    self.last_result = compute_nav_plan(m, v_ego, left_blindspot, right_blindspot, steering_pressed)
+    self.last_result = compute_nav_plan(m, v_ego, left_blindspot, right_blindspot, steering_pressed, maneuver_ready)
     self._travelled += min(max(_f(v_ego, 0.0), 0.0), MAX_SPEED_MPS) * step_dt
     return self.last_result

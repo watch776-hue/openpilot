@@ -96,6 +96,8 @@ def _make_sm(
 
   cs = car.CarState(
     vEgo=float(v_ego),
+    canValid=True,
+    blindspotDataFresh=True,
     aEgo=float(a_ego),
     standstill=bool(v_ego < 0.05),
     vCruise=float(v_cruise_kph),
@@ -895,6 +897,35 @@ class TestAudiQ3M3(unittest.TestCase):
     cs_nav_ok = car.CarState(vEgo=25.0, brakePressed=False, rightBlindspot=False)
     dh_nav.update(cs_nav_ok, lateral_active=True, lane_change_prob=0.0, nav_maneuver=exit_maneuver)
     self.assertEqual(dh_nav.desire, log.Desire.laneChangeRight)
+
+  def test_q3_maneuver_is_withheld_when_blindspot_data_or_vehicle_inputs_are_unavailable(self):
+    from openpilot.selfdrive.controls.lib.auto_overtake import maneuver_inputs_ready
+
+    cp = _make_audi_q3_cp()
+    nav = {"maneuver_type": "exit_right", "distance_m": 70.0}
+    for reason in ("no_blindspot", "invalid_can", "factory_braking"):
+      with self.subTest(reason=reason):
+        dh = DesireHelper(params=self.params)
+        cs = car.CarState(vEgo=27.0, canValid=True, blindspotDataFresh=True)
+        ready = maneuver_inputs_ready(cp, cs)
+        self.assertTrue(ready)
+        dh.update(cs, True, 0.5, nav_maneuver=nav, maneuver_ready=ready)
+        self.assertEqual(dh.desire, log.Desire.laneChangeRight)
+        if reason == "no_blindspot":
+          cs.blindspotDataFresh = False
+        elif reason == "invalid_can":
+          cs.canValid = False
+        else:
+          cs.stockAeb = True
+        ready = maneuver_inputs_ready(cp, cs)
+        self.assertFalse(ready)
+        for _ in range(100):
+          dh.update(cs, True, 0.5, v_cruise=32.0, has_lead=True, v_lead=18.0, d_lead=35.0,
+                    nav_maneuver=nav, maneuver_ready=ready)
+          self.assertEqual(dh.desire, log.Desire.none)
+          self.assertEqual(dh.last_nav_plan.desire, "none")
+          self.assertEqual(dh.last_overtake_plan.desire, "none")
+          self.assertEqual(dh.last_overtake_plan.overtake_accel_boost, 0.0)
 
   def test_b3_modeld_desire_helper_wiring(self) -> None:
     # 1. Verify modeld.py AST subscribes to radarState and passes full kwargs to DH.update()

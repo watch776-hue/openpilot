@@ -47,7 +47,8 @@ class DesireHelper:
 
   def update(self, carstate, lateral_active, lane_change_prob,
              v_cruise=None, has_lead=False, v_lead=0.0, d_lead=100.0,
-             left_lane_safe=True, right_lane_safe=True, nav_maneuver=_FROM_PARAMS, rhd=False):
+             left_lane_safe=True, right_lane_safe=True, nav_maneuver=_FROM_PARAMS, rhd=False, maneuver_ready=True):
+    lateral_active = lateral_active and maneuver_ready
     v_ego = carstate.vEgo
     one_blinker = carstate.leftBlinker != carstate.rightBlinker
     below_lane_change_speed = v_ego < LANE_CHANGE_SPEED_MIN
@@ -79,6 +80,7 @@ class DesireHelper:
       right_blindspot=bool(carstate.rightBlindspot),
       steering_pressed=bool(carstate.steeringPressed),
       maneuver=nav_maneuver,
+      maneuver_ready=maneuver_ready,
     )
     self.last_nav_plan = nav_res
 

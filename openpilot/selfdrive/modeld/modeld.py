@@ -37,7 +37,7 @@ from openpilot.common.realtime import config_realtime_process, DT_MDL
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.common.transformations.model import get_warp_matrix
-from openpilot.selfdrive.controls.lib.auto_overtake import evaluate_vision_lane_clearance
+from openpilot.selfdrive.controls.lib.auto_overtake import evaluate_vision_lane_clearance, maneuver_inputs_ready
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, should_stop, smooth_value, get_curvature_from_plan
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
@@ -499,6 +499,8 @@ def main(demo=False):
         sm['carState'],
         sm['carControl'].latActive,
         lane_change_prob,
+        maneuver_ready=(maneuver_inputs_ready(CP, sm['carState']) and
+                        (CP.carFingerprint != "AUDI_Q3_MK2" or sm.all_checks(['carState', 'carControl']))),
         v_cruise=desire_inputs["v_cruise"],
         has_lead=desire_inputs["has_lead"],
         v_lead=desire_inputs["v_lead"],

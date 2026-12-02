@@ -43,6 +43,10 @@ VISION_MIN_LANE_PROB = 0.35      # minimum lane line probability to confirm an a
 _EPS = 1e-6
 
 
+def maneuver_inputs_ready(CP, CS) -> bool:
+  return CP.carFingerprint != "AUDI_Q3_MK2" or (CS.canValid and CS.blindspotDataFresh and not CS.stockAeb)
+
+
 @dataclass
 class OvertakePlanResult:
   state: str                 # "idle", "countdown", "executing", "blocked_bsm", "blocked_lane"
