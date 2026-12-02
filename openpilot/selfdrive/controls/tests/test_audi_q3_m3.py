@@ -833,12 +833,16 @@ class TestAudiQ3M3(unittest.TestCase):
 
     # Params refresh efficiency: _refresh_params reads immediately when called directly
     ctrl.params = self.params
-    self.params.put_bool("AlwaysOnLateral", False, block=True)
+    self.params.put_bool("VisionTurnSpeedControl", False, block=True)
+    self.params.put("AudiQ3CurveProfile", 2, block=True)
     ctrl._refresh_params()
-    self.assertFalse(ctrl.always_on_lateral_enabled)
-    self.params.put_bool("AlwaysOnLateral", True, block=True)
+    self.assertFalse(ctrl.v_tsc_enabled)
+    self.assertEqual(ctrl.curve_profile, 2)
+    self.params.put_bool("VisionTurnSpeedControl", True, block=True)
+    self.params.put("AudiQ3CurveProfile", 0, block=True)
     ctrl._refresh_params()
-    self.assertTrue(ctrl.always_on_lateral_enabled)
+    self.assertTrue(ctrl.v_tsc_enabled)
+    self.assertEqual(ctrl.curve_profile, 0)
 
   # ---- M6 Phase 2 Tier-5 Hardening Regression Tests (B1 & B3) ----
   def test_b1_alka_brake_aborts_nudgeless_and_nav_lane_change(self) -> None:
