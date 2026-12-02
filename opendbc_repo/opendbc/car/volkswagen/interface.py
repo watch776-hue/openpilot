@@ -21,6 +21,25 @@ from opendbc.car.volkswagen.values import (
 RADAR_ACC_06_ADDR = 0x122
 
 
+def apply_q3_j533_firmware_limits(CP: structs.CarParams) -> None:
+  if CP.carFingerprint != CAR.AUDI_Q3_MK2:
+    return
+  # The bundled upstream firmware routes powertrain on 0 and isolated radar on 2.
+  # Only LONG_CONTROL is defined for its Volkswagen MQB safety model.
+  unsupported = (VolkswagenFlags.BUS_SWAP | VolkswagenFlags.RADAR_BUS1 |
+                 VolkswagenFlags.RADARLESS | VolkswagenFlags.UDS_RADAR_DISABLE)
+  if (CP.networkLocation == NetworkLocation.gateway and CP.flags & VolkswagenFlags.RADAR_ISOLATED
+      and not CP.flags & unsupported and len(CP.safetyConfigs) == 1
+      and CP.safetyConfigs[0].safetyModel == structs.CarParams.SafetyModel.volkswagen
+      and not (CP.safetyConfigs[0].safetyParam & ~int(VolkswagenSafetyFlags.LONG_CONTROL))):
+    return
+  CP.dashcamOnly = True
+  CP.passive = True
+  CP.openpilotLongitudinalControl = False
+  CP.alphaLongitudinalAvailable = False
+  CP.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.noOutput)]
+
+
 def _read_param_raw(key: str) -> str | None:
   prefix = os.environ.get("OPENPILOT_PREFIX", "d").lstrip("/") or "d"
   candidate_roots: list[Path] = []

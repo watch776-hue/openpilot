@@ -1,4 +1,6 @@
+import hashlib
 import os
+from pathlib import Path
 import subprocess
 import sys
 import sysconfig
@@ -267,8 +269,14 @@ messaging = [socketmaster, msgq, 'capnp', 'kj',]
 Export('messaging')
 
 
-# Build other submodules
-SConscript(['panda/SConscript'])
+# This 3X deployment ships comma's nightly-dev H7 bootstub and signed application
+# from 4ca72298b7b15d2a622350cc92c967dde4403193. Keep the pair together on rebuild.
+for firmware, digest in {
+  "bootstub.panda_h7.bin": "e251c7a0fc8da0ae237d4550b5566da1921bdadecfd7ae8cabcb983f1f9436e9",
+  "panda_h7.bin.signed": "003109ec1c14d2bd91ff0bcdbff471b67ac56ae092418122d067783f7dd2899c",
+}.items():
+  if hashlib.sha256((Path(Dir("#").abspath) / "panda/board/obj" / firmware).read_bytes()).hexdigest() != digest:
+    raise RuntimeError(f"Unexpected panda firmware: {firmware}")
 
 # Build rednose library
 SConscript(['rednose_repo/rednose/SConscript'])

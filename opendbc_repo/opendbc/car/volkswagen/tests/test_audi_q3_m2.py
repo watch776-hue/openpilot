@@ -34,7 +34,7 @@ from opendbc.car.volkswagen.harness import (
   serialize_detected_topology,
   to_detected_topology_json,
 )
-from opendbc.car.volkswagen.interface import CarInterface
+from opendbc.car.volkswagen.interface import CarInterface, apply_q3_j533_firmware_limits
 from opendbc.car.volkswagen.values import (
   CAR,
   CanBus,
@@ -546,6 +546,29 @@ class TestAudiQ3Tier1LongitudinalCoSim(unittest.TestCase):
 
     CP = CarInterface.get_params(CAR.AUDI_Q3_MK2, fp, [], alpha_long=True, is_release=False, docs=False)
     return CP, plant
+
+  def test_packaged_firmware_accepts_only_upstream_j533_routing(self):
+    for name in ("T2", "T3", "T4", "T5", "T_RADARLESS"):
+      with self.subTest(name=name):
+        cp, _ = self._make_tier1_cp(name)
+        ci = CarInterface(cp)
+        apply_q3_j533_firmware_limits(ci.CP)
+        if name in ("T2", "T4"):
+          self.assertFalse(cp.dashcamOnly)
+          self.assertTrue(cp.openpilotLongitudinalControl)
+          self.assertEqual(cp.safetyConfigs[0].safetyParam, int(VolkswagenSafetyFlags.LONG_CONTROL))
+        else:
+          self.assertTrue(cp.passive)
+          self.assertTrue(cp.dashcamOnly)
+          self.assertFalse(cp.openpilotLongitudinalControl)
+          self.assertEqual(cp.safetyConfigs[0].safetyModel, structs.CarParams.SafetyModel.noOutput)
+          cc = structs.CarControl(enabled=True, latActive=True, longActive=True)
+          self.assertEqual(ci.CC.update(cc, ci.CS, 0)[1], [])
+
+    cp, _ = self._make_tier1_cp("T2")
+    cp.safetyConfigs[0].safetyParam |= 0x40
+    apply_q3_j533_firmware_limits(cp)
+    self.assertTrue(cp.passive)
 
   def test_all_tier1_topologies_closed_loop_with_libsafety(self):
     for topo_name in ("T2", "T3", "T4", "T5", "T_RADARLESS"):
