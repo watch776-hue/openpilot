@@ -1235,3 +1235,6 @@ msgstr "最近一次繼電器掃描"
 
 msgid "Audi Q3 startup report"
 msgstr "Audi Q3 啟動診斷"
+
+msgid "MQB gateway IDs on CAN 1"
+msgstr "CAN 1 閘道訊號 ID"

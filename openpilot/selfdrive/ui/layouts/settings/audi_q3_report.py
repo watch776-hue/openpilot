@@ -68,6 +68,13 @@ def format_startup_report(report):
   counts = data.get("bus_ids")
   counts_text = " / ".join(f"CAN {b} = {n}" for b, n in counts.items() if str(b).isdigit() and type(n) is int) if isinstance(counts, dict) else ""
   rows.append(f"{tr('CAN IDs at identification')}  {counts_text or (tr('Not seen') if counts == {} else tr('No sample'))}")
+  if data.get("vehicle") == "AUDI_Q3_MK2":
+    gateway_ids = data.get("can1_gateway_ids")
+    if isinstance(gateway_ids, list):
+      gateway_text = ", ".join(names("can1_gateway_ids")) or tr("Not seen")
+    else:
+      gateway_text = tr("No sample")
+    rows.append(f"{tr('MQB gateway IDs on CAN 1')}  {gateway_text}")
   rows.append(f"{tr('Radar')} 0x122  {bus_list('radar')}     |     BSM 0x30F  {bus_list('bsm')}")
   rows.append(f"{tr('Safety configuration')}  {', '.join(names('input_safety')) or '?'}  →  {', '.join(names('safety')) or '?'}")
   rows.append(f"{tr('Identification source')}  {data.get('source', '?')}     |     {tr('Firmware entries')}  {data.get('firmware_count', '?')}")

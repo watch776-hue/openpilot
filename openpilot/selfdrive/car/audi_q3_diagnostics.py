@@ -3,6 +3,9 @@ from datetime import UTC, datetime
 
 from opendbc.car.volkswagen.values import CAR, VolkswagenFlags
 
+# Baseline opendbc 5cb4ca3, Volkswagen MQB gateway identification, on the first panda.
+MQB_GATEWAY_IDS = (0x40, 0x86, 0xB2, 0xFD)
+
 
 class StartupDiagnostics:
   KEY = "AudiQ3StartupDiagnostics"
@@ -25,6 +28,7 @@ class StartupDiagnostics:
     self.report["bus_ids"] = {str(bus): len(ids) for bus, ids in buses.items()}
     self.report["radar"] = [bus for bus, ids in buses.items() if 0x122 in ids]
     self.report["bsm"] = [bus for bus, ids in buses.items() if 0x30F in ids]
+    self.report["can1_gateway_ids"] = [f"0x{addr:02X}" for addr in MQB_GATEWAY_IDS if addr in buses.get(1, {})]
 
   def interface_selected(self, cp):
     self.report.update(vehicle=cp.carFingerprint, source=str(cp.fingerprintSource), firmware_count=len(cp.carFw),
